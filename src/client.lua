@@ -97,10 +97,11 @@ local function missingC4Capabilities()
     return missing
 end
 
--- Every Director callback the harness answers for. The harness defines a
--- global wrapper for each name whether or not the driver implements it, so a
--- call to an unimplemented handler is still recorded (as "not implemented")
--- rather than never reaching the driver at all.
+-- Every Director callback the harness answers for. Once a verified agent is
+-- receiving telemetry, the harness defines a global for each name whether or
+-- not the driver implements it, so a call to an unimplemented handler is
+-- recorded (as "not implemented"). Without an agent it defines none of the
+-- unimplemented ones: see activateHandlers and goDark.
 local HANDLER_NAMES = {
     'GetPrivateKeyPassword',
     'OnConnectionStatusChanged',
@@ -399,8 +400,8 @@ local _M = (function()
             { payload = C4:JsonEncode(envelope) }, false, false)
     end
 
-    -- Init-time boundary self-test — the highest-leverage guard. Before any
-    -- real handler runs, push a sentinel argument, return value and error
+    -- Late-init boundary self-test — the highest-leverage guard. Once an agent
+    -- has been found, and before it is challenged, push a sentinel argument, return value and error
     -- through the REAL instrument() path and assert round-trip fidelity across
     -- the driver-observable channels (args in, returns out, error out). If the
     -- boundary does not preserve them on this runtime — a future regression, or
@@ -447,6 +448,7 @@ local _M = (function()
 
         if not passed then
             self._instrumentationDisabled = true
+            self:goDark()
             self:reportSdkFault("boundary-self-test",
                 "instrumentation self-test failed: a driver-observable channel "
                 .. "was not preserved; running uninstrumented")
@@ -537,9 +539,21 @@ local _M = (function()
     -- documented; in practice the driver's logger is a singleton that
     -- already exists to be poked at, so the surprise factor is low.
     function anvil:installLoggerProxy(logger, logMap)
+        -- Remembered so goDark can undo it and a later verified agent can
+        -- redo it, whatever the state when Init ran.
+        self._loggerProxyTarget = { logger = logger, logMap = logMap }
+        if self._instrumentationDisabled
+            or (self._hasLateInited and not self:isAgentInstalled()) then
+            return
+        end
         if logger._anvilWrapped then
             return
         end
+
+        -- What each wrapped field held before, as a raw field: a method the
+        -- logger inherits through a metatable must come back as no field, not
+        -- as a copy of the inherited function.
+        local replaced = {}
 
         for canonicalLevel, _ in pairs(DEFAULT_LOG_MAP) do
             local methodName, allFound = resolveMethodName(logger, canonicalLevel, logMap)
@@ -556,7 +570,8 @@ local _M = (function()
 
                 local original = logger[methodName]
                 local levelName = string.upper(canonicalLevel)
-                logger[methodName] = function(self, ...)
+                local wrapper
+                wrapper = function(self, ...)
                     -- Support both call styles: colon (`Log:Info("x")`,
                     -- self == the logger) and dot (`Log.Info("x")`, where
                     -- what lands in `self` is really the first message
@@ -571,10 +586,34 @@ local _M = (function()
                     end
                     return original(self, ...)
                 end
+                replaced[methodName] = { raw = rawget(logger, methodName), wrapper = wrapper }
+                logger[methodName] = wrapper
             end
         end
 
         logger._anvilWrapped = true
+        self._loggerProxy = { logger = logger, replaced = replaced }
+    end
+
+    -- Put the driver's logger back as it was: each method the proxy replaced,
+    -- unless the driver has since replaced it again, and no marker field.
+    function anvil:uninstallLoggerProxy()
+        local proxy = self._loggerProxy
+        if not proxy then return end
+        self._loggerProxy = nil
+        for methodName, entry in pairs(proxy.replaced) do
+            if rawget(proxy.logger, methodName) == entry.wrapper then
+                rawset(proxy.logger, methodName, entry.raw)
+            end
+        end
+        rawset(proxy.logger, "_anvilWrapped", nil)
+    end
+
+    function anvil:reinstallLoggerProxy()
+        local target = self._loggerProxyTarget
+        if target and not self._loggerProxy then
+            self:installLoggerProxy(target.logger, target.logMap)
+        end
     end
 
     -- Cache for parameter names to avoid repeated source parsing
@@ -651,22 +690,126 @@ local _M = (function()
         GetPrivateKeyPassword = true,
     }
 
-    -- The harness registers the handler globals it owns right after defining
-    -- them, so the first instrumented call can detect a driver that defined
-    -- its handlers AFTER require'ing the SDK (replacing a harness wrapper).
-    function anvil:registerOwnedGlobals(globals)
-        self._ownedGlobals = globals
+    -- === Handler globals ===
+    --
+    -- The SDK takes a Director callback global only while it has a use for it,
+    -- and gives it back otherwise. Ownership is tracked per name:
+    -- _installedGlobals[name] is the wrapper the SDK put in _G, so every
+    -- install and restore can check that _G still holds it. A driver that
+    -- replaced a handler after the SDK took it keeps its replacement.
+    --
+    -- The lifecycle:
+    --   load            wrappers for the driver's implemented handlers, plus
+    --                   OnDriverLateInit (installInitHandlers). The init window
+    --                   is the one span the SDK captures before it knows
+    --                   whether an agent exists, and it is bounded.
+    --   agent found     ExecuteCommand, so the verification proof can arrive
+    --                   (armProtocolHandlers)
+    --   agent verified  every known handler, implemented or not
+    --                   (activateHandlers)
+    --   no agent, or    every global back to the driver's own value, nil
+    --   failed / off    included (goDark). An agent installed after the
+    --                   driver loaded is found on the driver's next load.
+    anvil._installedGlobals = {}
+    anvil._specialWrappers = {}
+    local _genericWrappers = {}
+
+    -- Handlers whose global is not optional to the SDK's own protocol. Only
+    -- these get the clobber warning: replacing any other handler after the
+    -- require loses that handler's telemetry, not the SDK's ability to start.
+    local PROTOCOL_GLOBALS = {
+        OnDriverLateInit = true,
+        ExecuteCommand = true,
+    }
+
+    -- The harness defines the wrappers that do more than instrument (late-init
+    -- discovery, the proof intercept, the debug-property cache).
+    function anvil:registerSpecialWrappers(wrappers)
+        for name, fn in pairs(wrappers) do self._specialWrappers[name] = fn end
     end
 
-    -- Keep displaced driver handlers and SDK boundaries distinguishable.
-    function anvil:nameHandlerFrames(globals)
-        for name, original in pairs(self.EventHandlers) do
-            Diagnostics.registerFunction(original, { functionName = name, role = "driver" })
-            local wrapper = globals[name]
-            if wrapper and wrapper ~= original then
-                Diagnostics.registerFunction(wrapper, { functionName = name, role = "sdk" })
+    -- One stable function per name, so identity checks against _G hold.
+    function anvil:wrapperFor(name)
+        local special = self._specialWrappers[name]
+        if special then return special end
+        local wrapper = _genericWrappers[name]
+        if not wrapper then
+            wrapper = function(...)
+                return anvil:instrument(name, anvil.EventHandlers[name], ...)
+            end
+            _genericWrappers[name] = wrapper
+        end
+        return wrapper
+    end
+
+    -- Take one global. The driver's current value is recaptured first: after a
+    -- goDark the driver may have assigned the global itself, and that is the
+    -- handler a later wrapper must delegate to.
+    function anvil:installGlobal(name)
+        local wrapper = self:wrapperFor(name)
+        local current = _G[name]
+        if current == wrapper then
+            self._installedGlobals[name] = wrapper
+            return
+        end
+        self.EventHandlers[name] = current
+        _G[name] = wrapper
+        self._installedGlobals[name] = wrapper
+        if current ~= nil then
+            Diagnostics.registerFunction(current, { functionName = name, role = "driver" })
+        end
+        Diagnostics.registerFunction(wrapper, { functionName = name, role = "sdk" })
+    end
+
+    -- Give one global back, unless the driver has already replaced it.
+    function anvil:restoreGlobal(name)
+        local wrapper = self._installedGlobals[name]
+        if not wrapper then return end
+        self._installedGlobals[name] = nil
+        if _G[name] == wrapper then
+            _G[name] = self.EventHandlers[name]
+        end
+    end
+
+    -- At load: only what the init window can observe. Below the runtime floor
+    -- the SDK is off, so it takes nothing at all.
+    function anvil:installInitHandlers()
+        if self._unsupportedRuntime then return end
+        for _, name in ipairs(HANDLER_NAMES) do
+            if name == "OnDriverLateInit" or self.EventHandlers[name] ~= nil then
+                self:installGlobal(name)
             end
         end
+    end
+
+    -- An agent was discovered and is about to be challenged: its proof and
+    -- readiness announcement arrive through ExecuteCommand.
+    function anvil:armProtocolHandlers()
+        if self._instrumentationDisabled then return end
+        self:installGlobal("ExecuteCommand")
+    end
+
+    -- A verified agent is receiving telemetry: take every known handler, so a
+    -- call to one the driver does not implement is recorded as such.
+    function anvil:activateHandlers()
+        if self._instrumentationDisabled then return end
+        for _, name in ipairs(HANDLER_NAMES) do
+            self:installGlobal(name)
+        end
+        self:reinstallLoggerProxy()
+    end
+
+    -- No agent, a failed verification, or instrumentation switched off: hand
+    -- every global back so the driver runs as if the SDK were not vendored.
+    -- `keep` names the globals the SDK still needs (a pending re-challenge);
+    -- each is installed if it is not already.
+    function anvil:goDark(keep)
+        keep = keep or {}
+        for name in pairs(self._installedGlobals) do
+            if not keep[name] then self:restoreGlobal(name) end
+        end
+        for name in pairs(keep) do self:installGlobal(name) end
+        self:uninstallLoggerProxy()
     end
 
     -- One-shot: by the first instrumented call the driver chunk has fully
@@ -677,9 +820,8 @@ local _M = (function()
     function anvil:warnIfHandlerGlobalsClobbered()
         if self._clobberChecked then return end
         self._clobberChecked = true
-        if not self._ownedGlobals then return end
-        for name, harnessFn in pairs(self._ownedGlobals) do
-            if _G[name] ~= harnessFn then
+        for name, harnessFn in pairs(self._installedGlobals) do
+            if PROTOCOL_GLOBALS[name] and _G[name] ~= harnessFn then
                 print("Anvil: WARNING - _G." .. name .. " was redefined after the Anvil SDK was required."
                     .. " Define all C4 handlers BEFORE requiring the SDK;"
                     .. " with this global replaced, Anvil telemetry cannot start.")
@@ -702,20 +844,14 @@ local _M = (function()
         local isImplemented = func ~= nil
         local isSensitive = SensitiveHandlers[name]
 
-        -- if the agent isn't installed just call the function and don't do
-        -- any instrumentation
+        -- If the agent isn't installed just call the function and don't do
+        -- any instrumentation. An agent must be on the controller before the
+        -- driver loads: one installed later is found when the driver is next
+        -- loaded, because listening for it would mean defining OnDriverAdded
+        -- on every agent-less controller.
         if self._hasLateInited and not self:isAgentInstalled() then
-            -- Re-discover agent when a driver is added (handles agent installed after driver)
-            if name == "OnDriverAdded" then
-                self:discoverAnvilAgent()
-                if self:isAgentInstalled() then
-                    self:verifyAndStart()
-                end
-            end
-            if not self:isAgentInstalled() then
-                if isImplemented then return func(...) end
-                return
-            end
+            if isImplemented then return func(...) end
+            return
         end
 
         -- Each C4 entry-point invocation is a trace root. traceId
@@ -1049,20 +1185,21 @@ local _M = (function()
     -- callback: function - the callback function to execute
     -- ...: any additional arguments to pass to C4:SetTimer
     function anvil:setTimer(duration, callback, ...)
-        if self._instrumentationDisabled then return C4:SetTimer(duration, callback, ...) end
+        -- With no agent the driver's own callback goes straight to C4:SetTimer:
+        -- no wrapper, no caller lookup. A timer set now and an agent installed
+        -- before it fires loses that one timer's error capture.
+        if self._instrumentationDisabled or (self._hasLateInited and not self:isAgentInstalled()) then
+            return C4:SetTimer(duration, callback, ...)
+        end
         local extraArgs = pack(...)
         local timerName = "Timer"
-        -- Keep the callback wrapper so an agent installed later can receive
-        -- future errors, but do no diagnostic work while an agent is absent.
-        if not (self._hasLateInited and not self:isAgentInstalled()) then
-            pcall(function()
-                -- This closure and pcall add two frames above setTimer.
-                local callerInfo = debug.getinfo(4, "Sl")
-                if callerInfo then
-                    timerName = string.format("Timer@%s:%d", callerInfo.short_src, callerInfo.currentline)
-                end
-            end)
-        end
+        pcall(function()
+            -- This closure and pcall add two frames above setTimer.
+            local callerInfo = debug.getinfo(4, "Sl")
+            if callerInfo then
+                timerName = string.format("Timer@%s:%d", callerInfo.short_src, callerInfo.currentline)
+            end
+        end)
 
         local function timerCallback(timer, ...)
             if self._instrumentationDisabled or (self._hasLateInited and not self:isAgentInstalled()) then
@@ -1102,6 +1239,7 @@ local _M = (function()
 
     function anvil:start()
         self._agentReady = true
+        self:activateHandlers()
         self:processQueue()
     end
 
@@ -1125,6 +1263,7 @@ local _M = (function()
     -- announcement never lands. Neither weakens the decision; both only cause
     -- the SDK to demand a real proof again.
     function anvil:verifyAndStart()
+        self:armProtocolHandlers()
         if not AgentVerify.enabled() then
             self:start()
             return
@@ -1264,7 +1403,12 @@ local _M = (function()
         self.AGENT_DEVICE_ID = nil
         self:discardQueue()
         if not (opts and opts.retryable == false) then
+            -- Still listening: the re-challenge's proof and the agent's
+            -- readiness announcement arrive through ExecuteCommand.
+            self:goDark({ ExecuteCommand = true })
             self:scheduleVerifyRetry()
+        else
+            self:goDark()
         end
     end
 
@@ -1425,6 +1569,12 @@ local _M = (function()
 
     function anvil:sendData(data)
         if not data then
+            return
+        end
+
+        -- Switched off (runtime floor or failed self-test): nothing is ever
+        -- sent, so nothing may be queued either.
+        if self._instrumentationDisabled then
             return
         end
 

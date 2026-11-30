@@ -111,29 +111,33 @@ Anvil = Anvil or {
     end
 }
 
-function OnDriverLateInit(...)
-    -- Run the boundary self-test before _hasLateInited flips: while it is still
-    -- false the probe takes the instrumented (xpcall) path rather than the
-    -- agent-absent short-circuit, so it actually exercises the boundary that
-    -- ships to the driver. A failure disables instrumentation and fails open.
-    anvil:runBoundarySelfTest()
-
+local function harnessOnDriverLateInit(...)
     anvil._hasLateInited = true
 
     anvil:discoverAnvilAgent()
 
     if anvil:isAgentInstalled() then
-        -- With an attestation root embedded this challenges the discovered
-        -- device and starts only on a valid proof; without one it starts
-        -- immediately (verification disabled).
-        anvil:verifyAndStart()
+        -- The boundary self-test runs only where instrumentation will: with
+        -- no agent there is nothing to protect, so it is not worth the cost.
+        -- With the agent installed, instrument() takes the full xpcall path
+        -- the test needs. A failure disables instrumentation, gives every
+        -- global back and fails open.
+        if anvil:runBoundarySelfTest() then
+            -- With an attestation root embedded this challenges the discovered
+            -- device and starts only on a valid proof; without one it starts
+            -- immediately (verification disabled).
+            anvil:verifyAndStart()
+        end
     else
         -- Production contract: the same build ships everywhere and agent
         -- absence is the gate, so an agent-less controller must carry zero
         -- steady-state footprint. Discovery came up empty — nothing will
         -- ever drain the pre-late-init buffer; holding it would buy only
-        -- backfill for an install that (on production) never comes.
+        -- backfill for an install that (on production) never comes. Every
+        -- global goes back to the driver's own value. An agent installed
+        -- later is found the next time the driver loads.
         anvil:discardQueue()
+        anvil:goDark()
     end
 
     -- Keep the full result list, including nils, while the lifecycle beacon
@@ -157,15 +161,9 @@ function OnDriverLateInit(...)
     return unpack(results, 2, results.n)
 end
 
-function OnPropertyChanged(sProperty, ...)
+local function harnessOnPropertyChanged(sProperty, ...)
     anvil:refreshDebugCache(sProperty)
     return anvil:instrument('OnPropertyChanged', anvil.EventHandlers.OnPropertyChanged, sProperty, ...)
-end
-
--- OnDriverAdded is the SDK's one rediscovery trigger for an agent installed
--- after this driver. Delegates to the driver's own handler when captured.
-function OnDriverAdded(...)
-    return anvil:instrument('OnDriverAdded', anvil.EventHandlers.OnDriverAdded, ...)
 end
 
 -- The agent's verification proof arrives as an ExecuteCommand invocation, so
@@ -173,45 +171,22 @@ end
 -- addressed to the SDK is intercepted and never forwarded to the driver's
 -- handler — it would not exist without the SDK, so swallowing it is not a
 -- mutation of driver behaviour (the one carve-out from the non-mutation
--- rule). Everything else delegates exactly as the dynamic loop below would.
-function ExecuteCommand(strCommand, tParams)
+-- rule). Everything else delegates exactly as the generic wrapper would.
+local function harnessExecuteCommand(strCommand, tParams)
     if anvil:handleProtocolCommand(strCommand, tParams) then return end
     return anvil:instrument('ExecuteCommand', anvil.EventHandlers.ExecuteCommand, strCommand, tParams)
 end
 
--- Register every remaining known handler, implemented or not. Director only
--- calls globals that exist, so iterating the driver's captured handlers here
--- would leave unimplemented callbacks with no global, and a call to one would
--- never be recorded as "not implemented".
-for _, name in ipairs(anvil.HandlerNames) do
-    if name ~= "OnDriverLateInit" and name ~= "OnPropertyChanged"
-        and name ~= "OnDriverAdded" and name ~= "ExecuteCommand" then
-        _G[name] = function(...)
-            return anvil:instrument(name, anvil.EventHandlers[name], ...)
-        end
-    end
-end
-
--- Load-order contract: a driver must define its C4 handlers BEFORE requiring
--- the SDK. These globals now belong to the harness — record them so the first
--- instrumented call can warn if a later definition clobbered one (the classic
--- symptom: OnDriverLateInit replaced, Anvil never initialises, telemetry
--- silently queues until the cap discards it).
-anvil:registerOwnedGlobals({
-    OnDriverLateInit = OnDriverLateInit,
-    OnPropertyChanged = OnPropertyChanged,
-    OnDriverAdded = OnDriverAdded,
-    ExecuteCommand = ExecuteCommand,
+anvil:registerSpecialWrappers({
+    OnDriverLateInit = harnessOnDriverLateInit,
+    OnPropertyChanged = harnessOnPropertyChanged,
+    ExecuteCommand = harnessExecuteCommand,
 })
 
 Diagnostics.registerFunction(Anvil.CaptureError, { skip = true })
 
--- Now that every wrapper is installed in _G, register the names
--- for the frames the SDK reshaped: the driver's displaced originals (so the
--- throw site is named, not `?`) and the wrappers (labelled as the boundary).
--- Built here because only the harness knows which _G globals it now owns.
-local ownedWrappers = {}
-for _, name in ipairs(anvil.HandlerNames) do
-    ownedWrappers[name] = _G[name]
-end
-anvil:nameHandlerFrames(ownedWrappers)
+-- Load-order contract: a driver must define its C4 handlers BEFORE requiring
+-- the SDK. At load the SDK takes only the handlers the driver implements,
+-- plus OnDriverLateInit; nothing the driver lacks is defined until a verified
+-- agent is receiving telemetry (see the handler-globals section in client.lua).
+anvil:installInitHandlers()

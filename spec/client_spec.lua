@@ -522,8 +522,11 @@ describe('anvil', function()
         it('names the displaced driver handler frame, not the wrapper', function()
             local anvil, sent = instrumentedAnvil()
             local function driverHandler() local x = nil; return x.field end
-            anvil.EventHandlers = { OnPropertyChanged = driverHandler }
-            anvil:nameHandlerFrames({ OnPropertyChanged = function() end })
+            anvil.EventHandlers = {}
+            _G.OnPropertyChanged = driverHandler
+            anvil:registerSpecialWrappers({ OnPropertyChanged = function() end })
+            anvil:installGlobal('OnPropertyChanged')
+            _G.OnPropertyChanged = nil
             pcall(function() anvil:instrument('OnPropertyChanged', driverHandler) end)
             local top = sent[2].payload.stacktrace.frames[1]
             assert.are.equal('OnPropertyChanged', top.functionName)
@@ -535,8 +538,11 @@ describe('anvil', function()
             local anvil = instrumentedAnvil()
             local Diagnostics = require 'diagnostics'
             local wrapper = function() local x = nil; return x.field end
-            anvil.EventHandlers = { OnPropertyChanged = function() end }
-            anvil:nameHandlerFrames({ OnPropertyChanged = wrapper })
+            anvil.EventHandlers = {}
+            _G.OnPropertyChanged = function() end
+            anvil:registerSpecialWrappers({ OnPropertyChanged = wrapper })
+            anvil:installGlobal('OnPropertyChanged')
+            _G.OnPropertyChanged = nil
             local top
             local function onError()
                 top = Diagnostics.capture({ captureKind = 'exception', boundary = onError }).frames[1]
@@ -1584,26 +1590,28 @@ describe('anvil', function()
             end
         end)
 
-        it('skips registration diagnostics without an agent and captures future timer errors', function()
+        it('hands the driver callback straight to C4:SetTimer without an agent', function()
             local anvil = freshAnvil()
             anvil._hasLateInited = true
-            local installed = false
-            anvil.isAgentInstalled = function() return installed end
-            local callback, sent
-            C4.SetTimer = function(_, _, fn) callback = fn end
+            anvil.isAgentInstalled = function() return false end
+            local scheduled, sent
+            C4.SetTimer = function(_, _, fn) scheduled = fn end
             anvil.sendData = function(_, payload) sent = payload end
             local calls = 0
+            local function driverCallback() error('later failure', 0) end
             withDebugStubs({
                 getinfo = function() calls = calls + 1; error('debug unavailable') end,
             }, function()
-                anvil:setTimer(20, function() error('later failure', 0) end)
+                anvil:setTimer(20, driverCallback)
             end)
+            -- No wrapper and no caller lookup: the timer holds the driver's own
+            -- function, so it behaves exactly as with no SDK vendored.
             assert.are.equal(0, calls)
-            installed = true
-            local ok, err = pcall(callback, {})
+            assert.are.equal(driverCallback, scheduled)
+            local ok, err = pcall(scheduled, {})
             assert.is_false(ok)
             assert.are.equal('later failure', err)
-            assert.are.equal('error', sent.eventType)
+            assert.is_nil(sent)
         end)
 
         it('still schedules a timer when caller metadata capture fails', function()

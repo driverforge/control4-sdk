@@ -449,17 +449,42 @@ describe('harness', function()
             }, function() installed = true end
         end
 
-        it('defines a global for every known handler, implemented or not', function()
-            local _, anvil = loadHarness()
+        -- Every handler global the driver could see, by name. A missing entry
+        -- means the global is nil.
+        local function handlerGlobals(anvil)
+            local snapshot = {}
+            for _, name in ipairs(anvil.HandlerNames) do snapshot[name] = _G[name] end
+            return snapshot
+        end
+
+        it('defines no global for an unimplemented handler before an agent is verified', function()
+            local _, anvil = loadHarness((lateAgentC4({})))
             assert.is_true(#anvil.HandlerNames > 100)
+            for _, name in ipairs(anvil.HandlerNames) do
+                if name ~= 'OnDriverLateInit' then
+                    assert.is_nil(_G[name], name)
+                end
+            end
+        end)
+
+        it('defines a global for every known handler once a verified agent is receiving', function()
+            local c4, installAgent = lateAgentC4({})
+            installAgent()
+            local _, anvil = loadHarness(c4)
+            Driverforge:Init('drv_x')
+            _G.OnDriverLateInit()
+            assert.is_true(anvil:isAgentReady())
             for _, name in ipairs(anvil.HandlerNames) do
                 assert.is_function(_G[name], name)
             end
         end)
 
         it('records a call to an unimplemented handler as not implemented', function()
-            local _, anvil = loadHarness()
+            local c4, installAgent = lateAgentC4({})
+            installAgent()
+            local _, anvil = loadHarness(c4)
             Driverforge:Init('drv_x')
+            _G.OnDriverLateInit()
             local sent = {}
             anvil.sendData = function(_, envelope) sent[#sent + 1] = envelope end
 
@@ -486,18 +511,158 @@ describe('harness', function()
             assert.are.equal(true, sent[1].payload.implemented)
         end)
 
-        it('defines the OnDriverAdded global even when the driver does not', function()
-            loadHarness()
+        it('gives every global back on an agent-less late-init', function()
+            local driverHandlers = {
+                ReceivedFromProxy = function() return 'proxy' end,
+                OnPropertyChanged = function() end,
+                ExecuteCommand = function() end,
+            }
+            clearAnvilModules()
+            for name, fn in pairs(driverHandlers) do _G[name] = fn end
+            local before = {}
+            for name, fn in pairs(driverHandlers) do before[name] = fn end
+            local c4 = lateAgentC4({})  -- agent never installed
+            _G.C4 = c4
+            _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
+            require 'harness'
+            local anvil = package.loaded.client
+            Driverforge:Init('drv_x')
 
-            -- The Director only invokes handler globals that exist; without
-            -- this one, the rediscovery special case in instrument() is
-            -- unreachable for any driver that has no OnDriverAdded of its own.
-            assert.is_function(_G.OnDriverAdded)
+            -- Taken at load: the wrappers differ from the driver's functions.
+            assert.are_not.equal(before.ReceivedFromProxy, _G.ReceivedFromProxy)
+
+            _G.OnDriverLateInit()
+
+            local after = handlerGlobals(anvil)
+            for _, name in ipairs(anvil.HandlerNames) do
+                assert.are.equal(before[name], after[name], name)
+            end
+            assert.are.equal('proxy', _G.ReceivedFromProxy())
         end)
 
-        it('defines ExecuteCommand so a verification proof can arrive even with no driver command handler', function()
-            loadHarness()
+        it('does not define OnDriverAdded for a driver that lacks it', function()
+            loadHarness((lateAgentC4({})))
+            _G.OnDriverLateInit()
+
+            -- Listening for an agent installed later would mean defining this
+            -- on every agent-less controller. Such an agent is found on the
+            -- driver's next load instead.
+            assert.is_nil(_G.OnDriverAdded)
+        end)
+
+        it('defines ExecuteCommand once an agent is found, so its proof can arrive', function()
+            local c4, installAgent = lateAgentC4({})
+            installAgent()
+            loadHarness(c4)
+            assert.is_nil(_G.ExecuteCommand)
+            _G.OnDriverLateInit()
             assert.is_function(_G.ExecuteCommand)
+        end)
+
+        it('leaves a handler the driver replaced after load alone when giving globals back', function()
+            local _, anvil = loadHarness(lateAgentC4({}), nil, {
+                ReceivedFromProxy = function() return 'original' end,
+            })
+            local replacement = function() return 'replacement' end
+            _G.ReceivedFromProxy = replacement
+
+            _G.OnDriverLateInit()
+
+            assert.are.equal(replacement, _G.ReceivedFromProxy)
+        end)
+
+        it('re-takes the globals when a failed verification recovers, delegating to the driver\'s current handlers', function()
+            local sent = {}
+            local c4, installAgent = lateAgentC4(sent)
+            installAgent()
+            local _, anvil = loadHarness(c4, nil, {
+                ReceivedFromProxy = function() return 'first' end,
+            })
+            Driverforge:Init('drv_x')
+            _G.OnDriverLateInit()
+            c4.SetTimer = function() return { Cancel = function() end } end
+            anvil:failVerification('test', {})
+            assert.is_nil(_G.OnTimerExpired)
+
+            -- Assigned while the SDK held nothing: this is the handler a later
+            -- wrapper must call.
+            _G.ReceivedFromProxy = function() return 'current' end
+
+            -- What a valid proof on a retried challenge leads to.
+            anvil:discoverAnvilAgent()
+            anvil:start()
+            assert.is_true(anvil:isAgentReady())
+
+            assert.is_function(_G.OnTimerExpired)
+            assert.are.equal('current', _G.ReceivedFromProxy())
+            local sawProxyEvent = false
+            for _, p in ipairs(sent) do
+                local payload = p.payload
+                if type(payload) == 'table' and payload.payload and payload.payload.name == 'ReceivedFromProxy' then
+                    sawProxyEvent = true
+                end
+            end
+            assert.is_true(sawProxyEvent)
+        end)
+
+        it('keeps only ExecuteCommand while a failed verification can be retried', function()
+            local c4, installAgent = lateAgentC4({})
+            installAgent()
+            local _, anvil = loadHarness(c4, nil, {
+                ReceivedFromProxy = function() end,
+            })
+            local driverProxy = anvil.EventHandlers.ReceivedFromProxy
+            _G.OnDriverLateInit()
+            c4.SetTimer = function() return { Cancel = function() end } end
+
+            anvil:failVerification('test', {})
+
+            assert.is_function(_G.ExecuteCommand)
+            assert.is_nil(_G.OnDriverAdded)
+            assert.are.equal(driverProxy, _G.ReceivedFromProxy)
+            assert.is_nil(_G.OnTimerExpired)
+        end)
+
+        it('gives every global back when verification can never succeed', function()
+            local c4, installAgent = lateAgentC4({})
+            installAgent()
+            local _, anvil = loadHarness(c4)
+            _G.OnDriverLateInit()
+
+            anvil:failVerification('no runtime support', { retryable = false })
+
+            for _, name in ipairs(anvil.HandlerNames) do
+                assert.is_nil(_G[name], name)
+            end
+        end)
+
+        it('skips the boundary self-test on an agent-less controller', function()
+            local _, anvil = loadHarness((lateAgentC4({})))
+            local ran = false
+            anvil.runBoundarySelfTest = function() ran = true; return true end
+            _G.OnDriverLateInit()
+            assert.is_false(ran)
+        end)
+
+        it('puts the driver logger back as it was on an agent-less late-init', function()
+            loadHarness((lateAgentC4({})))
+            local class = {}
+            function class:info() end
+            class.__index = class
+            local logger = setmetatable({}, class)
+            function logger:error() end
+            local ownError = rawget(logger, 'error')
+
+            Driverforge:Init('drv_x', { logger = logger })
+            assert.are_not.equal(ownError, rawget(logger, 'error'))
+            assert.is_true(logger._anvilWrapped)
+
+            _G.OnDriverLateInit()
+
+            assert.are.equal(ownError, rawget(logger, 'error'))
+            -- Inherited through the metatable before the SDK: no own field after.
+            assert.is_nil(rawget(logger, 'info'))
+            assert.is_nil(rawget(logger, '_anvilWrapped'))
         end)
 
         it('intercepts the verification proof command and does NOT forward it to the driver handler', function()
@@ -561,39 +726,23 @@ describe('harness', function()
             assert.are.equal(0, #sent)
         end)
 
-        it('discovers a late-installed agent on driver-added and delivers future events (no backfill)', function()
+        it('ignores an agent installed after the driver loaded, until the driver loads again', function()
             local sent = {}
             local c4, installAgent = lateAgentC4(sent)
-            local Anvil, anvil = loadHarness(c4)
+            local _, anvil = loadHarness(c4, nil, { OnDriverAdded = function() end })
             Driverforge:Init('drv_x')
-
             _G.OnDriverLateInit()  -- agent not installed yet
-            assert.is_false(anvil:isAgentInstalled())
-
-            -- Sent while agent-less: dropped by design.
-            anvil:sendData({ eventType = 'log', payload = 'dropped-no-agent' })
-            assert.are.equal(0, #sent)
 
             installAgent()
             _G.OnDriverAdded()     -- Director: a driver (the agent) was added
 
-            assert.is_true(anvil:isAgentInstalled())
-            assert.is_true(anvil:isAgentReady())
-
-            -- Events from here on flow (alongside instrument()'s own
-            -- OnDriverAdded envelope); the pre-install drop is permanent.
-            anvil:sendData({ eventType = 'log', payload = 'after-agent' })
-
-            local sawFuture = false
-            for _, p in ipairs(sent) do
-                assert.are_not.equal('dropped-no-agent', p.payload.payload)
-                if p.payload.payload == 'after-agent' then sawFuture = true end
-            end
-            assert.is_true(sawFuture)
+            assert.is_false(anvil:isAgentInstalled())
+            anvil:sendData({ eventType = 'log', payload = 'dropped-no-agent' })
+            assert.are.equal(0, #sent)
         end)
 
         it('warns once when a driver clobbers a harness-owned global after load', function()
-            local Anvil = loadHarness()
+            local Anvil = loadHarness(nil, nil, { OnPropertyChanged = function() end })
             Driverforge:Init('drv_x')
 
             -- The load-order mistake: the driver defines its handler AFTER
@@ -713,10 +862,11 @@ describe('harness', function()
             anvil:instrument('OnPropertyChanged', function() end, 'Volume')
             assert.are.equal(0, Queue.length(anvil._eventQueue))
 
-            -- Late-init must not throw either: discovery is skipped entirely,
-            -- so the driver takes the same path as on an agent-less controller.
-            assert.has_no.errors(function() _G.OnDriverLateInit() end)
-            assert.is_false(anvil:isAgentInstalled())
+            -- Below the floor the SDK takes no handler global at all, so the
+            -- Director never calls into it: late-init is the driver's own.
+            for _, name in ipairs(anvil.HandlerNames) do
+                assert.is_nil(_G[name], name)
+            end
             assert.are.equal(0, Queue.length(anvil._eventQueue))
         end)
 
