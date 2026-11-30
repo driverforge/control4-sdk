@@ -741,6 +741,73 @@ describe('harness', function()
             assert.are.equal(0, #sent)
         end)
 
+        describe('conditional, dynamic-command, Zigbee and lifecycle callbacks', function()
+            local RETURNING = { 'TestCondition', 'GetConditionals', 'GetCommands', 'GetCommandParamList' }
+            local NOTIFYING = { 'OnZigbeeOnlineStatusChanged', 'OnZigbeePacketIn',
+                'OnZigbeePacketSuccess', 'OnZigbeePacketFailed', 'OnPoll', 'OnDriverRemovedFromProject' }
+
+            local function verifiedAgent(handlers)
+                local sent = {}
+                local c4, installAgent = lateAgentC4(sent)
+                installAgent()
+                local _, anvil = loadHarness(c4, nil, handlers)
+                Driverforge:Init('drv_x')
+                _G.OnDriverLateInit()
+                assert.is_true(anvil:isAgentReady())
+                local captured = {}
+                anvil.sendData = function(_, envelope) captured[#captured + 1] = envelope end
+                return anvil, captured
+            end
+
+            after_each(function()
+                for _, name in ipairs(RETURNING) do _G[name] = nil end
+                for _, name in ipairs(NOTIFYING) do _G[name] = nil end
+            end)
+
+            it('records an implemented TestCondition and returns its result unchanged', function()
+                local _, captured = verifiedAgent({
+                    TestCondition = function(name) return name == 'IS_ON', 'extra' end,
+                })
+                local function pack(...) return { n = select('#', ...), ... } end
+                assert.are.same({ n = 2, true, 'extra' }, pack(_G.TestCondition('IS_ON', {})))
+                assert.are.equal('TestCondition', captured[1].payload.name)
+                assert.are.equal(true, captured[1].payload.implemented)
+            end)
+
+            it('records each of them when the driver implements it', function()
+                local handlers = {}
+                for _, name in ipairs(RETURNING) do handlers[name] = function() return {} end end
+                for _, name in ipairs(NOTIFYING) do handlers[name] = function() end end
+                local _, captured = verifiedAgent(handlers)
+                local names = {}
+                for _, name in ipairs(RETURNING) do _G[name]() end
+                for _, name in ipairs(NOTIFYING) do _G[name]() end
+                for _, envelope in ipairs(captured) do names[envelope.payload.name] = true end
+                for _, name in ipairs(RETURNING) do assert.is_true(names[name] == true, name) end
+                for _, name in ipairs(NOTIFYING) do assert.is_true(names[name] == true, name) end
+            end)
+
+            it('stubs one the driver does not implement once an agent is verified, returning nothing', function()
+                local _, captured = verifiedAgent()
+                -- Measured on a controller: a stub returning nothing reads as
+                -- no handler. Static commands and conditionals still list, and
+                -- an untestable condition is false.
+                for _, name in ipairs(RETURNING) do
+                    assert.is_function(_G[name], name)
+                    assert.are.equal(0, select('#', _G[name]()), name)
+                end
+                assert.are.equal(#RETURNING, #captured)
+                for _, envelope in ipairs(captured) do
+                    assert.are.equal(false, envelope.payload.implemented)
+                end
+            end)
+
+            it('stubs the notification callbacks like any other once an agent is verified', function()
+                verifiedAgent()
+                for _, name in ipairs(NOTIFYING) do assert.is_function(_G[name], name) end
+            end)
+        end)
+
         it('warns once when a driver clobbers a harness-owned global after load', function()
             local Anvil = loadHarness(nil, nil, { OnPropertyChanged = function() end })
             Driverforge:Init('drv_x')

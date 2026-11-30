@@ -260,6 +260,20 @@ local HANDLER_NAMES = {
     'OnAccessModeChanged',
     'OnDeviceDiscovered',
     'OnSysmanResponse',
+    -- Programming conditionals and dynamic commands. Composer and Director
+    -- read what these return, and a stub returning nothing reads exactly as
+    -- no handler (measured on hardware): static XML commands and conditionals
+    -- are still listed, and an untestable condition is false.
+    'TestCondition',
+    'GetConditionals',
+    'GetCommands',
+    'GetCommandParamList',
+    'OnZigbeeOnlineStatusChanged',
+    'OnZigbeePacketIn',
+    'OnZigbeePacketSuccess',
+    'OnZigbeePacketFailed',
+    'OnPoll',
+    'OnDriverRemovedFromProject',
 }
 
 -- The driver's own handlers, captured before the harness replaces the
