@@ -51,7 +51,14 @@ M.READY_COMMAND = "AGENT_READY"
 M.EXPECTED_ISSUER = "https://driverforge.com"
 -- The two agents are told apart by kind, and each kind has its own audience,
 -- so an attestation minted for one can never satisfy a challenge to the
--- other. The Anvil Agent keeps the audience it has always had.
+-- other. Audiences are compared by exact string equality, never by prefix:
+-- the shared "driverforge-sdk" stem is naming only.
+--
+-- The Anvil Agent keeps the audience it has always had, and must. Every SDK
+-- already shipped inside a driver checks for exactly "driverforge-sdk", so
+-- renaming it would fail verification, and switch off telemetry, in every
+-- deployed driver. An array audience would not help either: older SDKs
+-- compare it as a string.
 M.AUDIENCES = {
     anvil = "driverforge-sdk",
     driverforge = "driverforge-sdk/driverforge-agent",
