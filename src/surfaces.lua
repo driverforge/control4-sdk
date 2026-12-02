@@ -12,6 +12,11 @@
 --   isBound()             whether it currently has an agent
 --   onBind(id, kind)      take the agent the SDK found
 --   onUnbind()            give it back (the agent went away)
+--   commands              optional: { [command] = function(params) }, the
+--                         protocol commands an agent sends to this surface.
+--                         While the surface is bound the SDK intercepts them
+--                         on ExecuteCommand and never passes them to the
+--                         driver: they would not exist without the SDK.
 --
 -- The registry holds no timers and calls nothing on C4: discovery and the
 -- schedule's clock belong to the caller. Every callback runs in pcall, so a
@@ -85,6 +90,9 @@ function M.register(registry, spec)
             return nil, "surface " .. spec.name .. " is missing " .. field
         end
     end
+    if spec.commands ~= nil and type(spec.commands) ~= "table" then
+        return nil, "surface " .. spec.name .. " has commands that are not a table"
+    end
     for _, existing in ipairs(registry.list) do
         if existing.name == spec.name then
             return nil, "surface " .. spec.name .. " is already registered"
@@ -127,6 +135,25 @@ function M.bind(registry, deviceId, kind)
         end
     end
     return bound
+end
+
+-- The handler a bound surface declared for `command`, or nil.
+function M.commandHandler(registry, command)
+    for _, s in ipairs(registry.list) do
+        local handler = type(s.commands) == "table" and s.commands[command] or nil
+        if type(handler) == "function" and truthy(s.isBound) then return handler end
+    end
+    return nil
+end
+
+-- Whether any bound surface expects protocol commands.
+function M.needsCommands(registry)
+    for _, s in ipairs(registry.list) do
+        if type(s.commands) == "table" and next(s.commands) ~= nil and truthy(s.isBound) then
+            return true
+        end
+    end
+    return false
 end
 
 -- The agent went away: every surface gives it back.

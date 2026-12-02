@@ -846,6 +846,11 @@ local _M = (function()
     -- each is installed if it is not already.
     function anvil:goDark(keep)
         keep = keep or {}
+        -- A bound surface still listening for its protocol commands keeps
+        -- ExecuteCommand, whatever telemetry is doing.
+        if self._surfaces and Surfaces.needsCommands(self._surfaces) then
+            keep.ExecuteCommand = true
+        end
         for name in pairs(self._installedGlobals) do
             if not keep[name] then self:restoreGlobal(name) end
         end
@@ -1554,6 +1559,11 @@ local _M = (function()
             self:handleAgentReady()
             return true
         end
+        local handler = Surfaces.commandHandler(self._surfaces, command)
+        if handler then
+            self:runSdkWork("surface:" .. tostring(command), function() handler(params or {}) end)
+            return true
+        end
         return false
     end
 
@@ -1764,6 +1774,11 @@ local _M = (function()
         if deviceId then
             Surfaces.bind(self._surfaces, deviceId, kind)
             self:debug(kind, " agent identified, device id: ", deviceId)
+            -- A bound surface that hears from the agent needs ExecuteCommand
+            -- even when telemetry is off or below its floor.
+            if Surfaces.needsCommands(self._surfaces) then
+                self:installGlobal("ExecuteCommand")
+            end
         end
         return deviceId, kind
     end

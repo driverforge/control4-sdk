@@ -408,6 +408,43 @@ describe('agent precedence and surfaces', function()
             assert.are.equal(2, s.bound.id)
         end)
 
+        it('routes its protocol commands to it, never to the driver', function()
+            local env = { installed = { ['driverforge-agent.c4z'] = 2 } }
+            local driverSaw = {}
+            load(env, nil, { ExecuteCommand = function(cmd) driverSaw[#driverSaw + 1] = cmd end })
+            local s = extension(env, { driverforge = true })
+            local got
+            s.commands = { EXT_RESPONSE = function(params) got = params end }
+            Driverforge:RegisterSurface(s)
+            OnDriverLateInit()
+
+            ExecuteCommand('EXT_RESPONSE', { payload = 'x' })
+            ExecuteCommand('DRIVER_COMMAND', {})
+            assert.are.same({ payload = 'x' }, got)
+            assert.are.same({ 'DRIVER_COMMAND' }, driverSaw)
+        end)
+
+        it('takes ExecuteCommand for a commands surface even with telemetry dark', function()
+            local env = { installed = { ['driverforge-agent.c4z'] = 2 } }
+            local anvil = load(env)
+            local s = extension(env, { driverforge = true })
+            s.commands = { EXT_RESPONSE = function() end }
+            Driverforge:RegisterSurface(s)
+            OnDriverLateInit()
+            assert.is_false(anvil:isAgentReady())
+            assert.is_function(_G.ExecuteCommand)
+        end)
+
+        it('gives ExecuteCommand back when no bound surface needs it', function()
+            local env = {}
+            load(env)
+            local s = extension(env, { driverforge = true })
+            s.commands = { EXT_RESPONSE = function() end }
+            Driverforge:RegisterSurface(s)
+            OnDriverLateInit()
+            assert.is_nil(_G.ExecuteCommand)
+        end)
+
         it('rejects a malformed surface', function()
             local env = {}
             load(env)
