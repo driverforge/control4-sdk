@@ -34,6 +34,10 @@ Driverforge = Driverforge or {
     --                            the lowest level forwarded, and extra
     --                            argument/property names to redact
     --
+    --   <surface name>           options for a module that registered a
+    --                            surface under that name (see surfaces.lua);
+    --                            the SDK passes them through unread
+    --
     -- The driver's filename is NOT a parameter: the SDK reads it from
     -- C4:GetDriverFileName() when it first needs it. A caller-supplied name
     -- could disagree with the file actually running and mis-attribute usage.
@@ -80,6 +84,9 @@ Driverforge = Driverforge or {
                 anvil:installLoggerProxy(opts.logger, opts.logMap)
             end
         end
+
+        anvil._initialised = true
+        require('surfaces').configure(anvil._surfaces, opts, token)
     end,
 }
 
@@ -159,6 +166,9 @@ function Driverforge:RegisterSurface(spec)
     local Surfaces = require 'surfaces'
     local registered, reason = Surfaces.register(anvil._surfaces, spec)
     if not registered then return nil, reason end
+    if anvil._initialised then
+        Surfaces.configureOne(spec, anvil._clientOptions, anvil._token)
+    end
     if anvil._hasLateInited then
         anvil:connectAgent()
         anvil:startDiscoveryLoop()

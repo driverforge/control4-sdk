@@ -76,6 +76,28 @@ describe('surfaces', function()
             assert.matches('already registered', reason)
         end)
 
+        it('rejects a name the SDK reads as its own option', function()
+            local ok, reason = Surfaces.register(Surfaces.new(), surface({ name = 'fleet' }))
+            assert.is_nil(ok)
+            assert.matches('is an SDK option', reason)
+        end)
+
+        it('hands each surface only its own options', function()
+            local r = Surfaces.new()
+            local got = {}
+            Surfaces.register(r, surface({ name = 'a', configure = function(o, t) got.a = { o, t } end }))
+            Surfaces.register(r, surface({ name = 'b', configure = function(o, t) got.b = { o, t } end }))
+            Surfaces.configure(r, { a = { x = 1 } }, 'drv_t')
+            assert.are.same({ { x = 1 }, 'drv_t' }, got.a)
+            assert.are.same({ nil, 'drv_t' }, got.b)
+        end)
+
+        it('contains a configure that throws', function()
+            local r = Surfaces.new()
+            Surfaces.register(r, surface({ configure = function() error('boom') end }))
+            assert.has_no.errors(function() Surfaces.configure(r, {}, 'drv_t') end)
+        end)
+
         it('binds only surfaces that accept the kind', function()
             local r = Surfaces.new()
             local anvilOnly = surface({ name = 'a', accepts = function(k) return k == 'anvil' end })

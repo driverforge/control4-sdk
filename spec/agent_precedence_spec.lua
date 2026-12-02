@@ -445,6 +445,16 @@ describe('agent precedence and surfaces', function()
             assert.is_nil(_G.ExecuteCommand)
         end)
 
+        it('configures a surface registered after Init with its options', function()
+            local env = {}
+            load(env, { ext = { mode = 'x' } })
+            local s = extension(env, { driverforge = true })
+            local got
+            s.configure = function(options, token) got = { options, token } end
+            Driverforge:RegisterSurface(s)
+            assert.are.same({ { mode = 'x' }, 'drv_test' }, got)
+        end)
+
         it('rejects a malformed surface', function()
             local env = {}
             load(env)

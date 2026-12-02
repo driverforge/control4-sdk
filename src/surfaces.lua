@@ -3,7 +3,8 @@
 -- A surface is anything that only works with an agent on the controller. Each
 -- declares, for itself:
 --
---   name                  for diagnostics
+--   name                  for diagnostics, and the key the surface's own
+--                         options take in Driverforge:Init's opts table
 --   supported()           whether this runtime meets the surface's OS floor
 --   optedIn()             whether the driver asked for it; only opted-in
 --                         surfaces keep the SDK looking for an agent that was
@@ -17,6 +18,12 @@
 --                         While the surface is bound the SDK intercepts them
 --                         on ExecuteCommand and never passes them to the
 --                         driver: they would not exist without the SDK.
+--   configure(options, token)
+--                         optional: receives opts[name] from Driverforge:Init
+--                         (nil when the driver passed none) and the driver's
+--                         token. Called once Init has run, whichever of the
+--                         two happens first, so a driver can require a module
+--                         that registers a surface before or after Init.
 --
 -- The registry holds no timers and calls nothing on C4: discovery and the
 -- schedule's clock belong to the caller. Every callback runs in pcall, so a
@@ -79,6 +86,13 @@ end
 
 local REQUIRED = { "supported", "optedIn", "accepts", "isBound", "onBind", "onUnbind" }
 
+-- Init options the SDK reads itself. A surface named after one of these would
+-- receive options meant for the SDK.
+local RESERVED = {
+    agentDriverName = true, driverforgeAgentDriverName = true,
+    fleet = true, logger = true, logMap = true,
+}
+
 -- Add a surface. Returns nil + reason for a spec missing a callback, so a
 -- malformed registration fails at the call that made it.
 function M.register(registry, spec)
@@ -89,6 +103,12 @@ function M.register(registry, spec)
         if type(spec[field]) ~= "function" then
             return nil, "surface " .. spec.name .. " is missing " .. field
         end
+    end
+    if RESERVED[spec.name] then
+        return nil, "surface name " .. spec.name .. " is an SDK option"
+    end
+    if spec.configure ~= nil and type(spec.configure) ~= "function" then
+        return nil, "surface " .. spec.name .. " has a configure that is not a function"
     end
     if spec.commands ~= nil and type(spec.commands) ~= "table" then
         return nil, "surface " .. spec.name .. " has commands that are not a table"
@@ -154,6 +174,18 @@ function M.needsCommands(registry)
         end
     end
     return false
+end
+
+-- Hand a surface its Init options. Returns false if configure threw.
+function M.configureOne(spec, opts, token)
+    if type(spec.configure) ~= "function" then return true end
+    local options = type(opts) == "table" and opts[spec.name] or nil
+    return (safe(spec.configure, options, token))
+end
+
+-- Hand every registered surface its Init options.
+function M.configure(registry, opts, token)
+    for _, s in ipairs(registry.list) do M.configureOne(s, opts, token) end
 end
 
 -- The agent went away: every surface gives it back.
