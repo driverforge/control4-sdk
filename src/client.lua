@@ -2,6 +2,9 @@ local Queue = require "queue"
 local Diagnostics = require "diagnostics"
 local LogArgs = require "log_args"
 local AgentVerify = require "agent_verify"
+local Surfaces = require "surfaces"
+local Aggregate = require "aggregate"
+local Redact = require "redact"
 
 -- The C4 runtime is LuaJIT without 5.2 compat: table.unpack does not exist
 -- there, only the 5.1 global unpack does. (Test runners often alias the two,
@@ -293,6 +296,9 @@ local _M = (function()
 
         SEND_DATA_COMMAND = "DRIVER_DATA",
         AGENT_DRIVER_FILENAME = "anvil-agent.c4z",
+        -- The production agent. When it is installed the SDK binds to it and
+        -- never looks for the Anvil Agent.
+        DRIVERFORGE_AGENT_DRIVER_FILENAME = "driverforge-agent.c4z",
         _token = nil,
         -- Resolved on first use by driverFileName(), never at Init.
         _driverFileName = nil,
@@ -308,6 +314,15 @@ local _M = (function()
         -- the AGENT_DRIVER_FILENAME default. SDK-internal: never sent to the
         -- agent, and only ever selects this driver's OWN send target.
         _agentDriverName = nil,
+        -- The same, for the Driverforge Agent (opts.driverforgeAgentDriverName).
+        _driverforgeAgentDriverName = nil,
+        -- Which kind of agent telemetry is bound to: "anvil" or "driverforge".
+        -- Everything that differs between the two keys off this, never off a
+        -- filename.
+        _agentKind = nil,
+        -- Normalised `fleet` options when the driver opted into Fleet, nil
+        -- otherwise. Without it a Driverforge Agent receives no telemetry.
+        _fleet = nil,
         _eventLastLogs = {},
         _eventStacktraces = {},
         _errorMessages = {},
@@ -437,9 +452,10 @@ local _M = (function()
         local ARG, RET = {}, {}            -- unique identities: == only if truly round-tripped
         local BOOM = "anvil-selftest-boom-" .. tostring(RET)
 
-        local realSend, realTb = self.sendData, self.traceback
+        local realSend, realTb, realTiming = self.sendData, self.traceback, self.recordHandlerTiming
         self.sendData = function() end
         self.traceback = function() end
+        self.recordHandlerTiming = function() end
 
         local passed = false
         pcall(function()
@@ -458,7 +474,7 @@ local _M = (function()
             passed = forwardOk and errorOk
         end)
 
-        self.sendData, self.traceback = realSend, realTb
+        self.sendData, self.traceback, self.recordHandlerTiming = realSend, realTb, realTiming
 
         if not passed then
             self._instrumentationDisabled = true
@@ -719,11 +735,15 @@ local _M = (function()
     --                   whether an agent exists, and it is bounded.
     --   agent found     ExecuteCommand, so the verification proof can arrive
     --                   (armProtocolHandlers)
-    --   agent verified  every known handler, implemented or not
-    --                   (activateHandlers)
+    --   agent verified  every known handler, implemented or not, for the
+    --                   Anvil Agent; only the implemented ones for the
+    --                   Driverforge Agent, which records no per-callback
+    --                   events (activateHandlers)
     --   no agent, or    every global back to the driver's own value, nil
     --   failed / off    included (goDark). An agent installed after the
-    --                   driver loaded is found on the driver's next load.
+    --                   driver loaded is found on the driver's next load,
+    --                   or sooner by the discovery loop when the driver
+    --                   opted into a surface that needs one.
     anvil._installedGlobals = {}
     anvil._specialWrappers = {}
     local _genericWrappers = {}
@@ -804,11 +824,18 @@ local _M = (function()
     end
 
     -- A verified agent is receiving telemetry: take every known handler, so a
-    -- call to one the driver does not implement is recorded as such.
+    -- call to one the driver does not implement is recorded as such. Fleet
+    -- records no per-callback events, so for the Driverforge Agent there is
+    -- nothing to learn from an unimplemented handler and the SDK leaves those
+    -- globals alone.
     function anvil:activateHandlers()
         if self._instrumentationDisabled then return end
+        local fleet = self._agentKind == "driverforge"
         for _, name in ipairs(HANDLER_NAMES) do
-            self:installGlobal(name)
+            if not fleet or self.EventHandlers[name] ~= nil or PROTOCOL_GLOBALS[name]
+                or self._specialWrappers[name] then
+                self:installGlobal(name)
+            end
         end
         self:reinstallLoggerProxy()
     end
@@ -922,6 +949,14 @@ local _M = (function()
         end, onError))
         local success, result = results[1], results[2]
         local endTime = C4:GetTime()
+
+        -- Fleet's Insights health: one timing sample per call, folded into
+        -- the current window. Isolated like everything below.
+        if self._fleet then
+            self:runSdkWork("timing:" .. name, function()
+                self:recordHandlerTiming(name, endTime - startTime, not success)
+            end)
+        end
 
         -- === Telemetry: fully isolated from the driver. Any throw here is
         -- SDK-origin by construction; runSdkWork swallows it, routes it to the
@@ -1354,7 +1389,8 @@ local _M = (function()
             return
         end
         local message = "Anvil: TELEMETRY DISABLED for " .. tostring(self:driverFileName())
-            .. " - the device claiming to be the Anvil agent failed identity verification ("
+            .. " - the device claiming to be the " .. self:agentDisplayName()
+            .. " failed identity verification ("
             .. tostring(reason) .. "). This driver's events, logs and errors are being"
             .. " discarded, not sent."
         print(message)
@@ -1369,7 +1405,12 @@ local _M = (function()
         if not self._telemetryDisabledReason then return end
         self._telemetryDisabledReason = nil
         print("Anvil: telemetry restored for " .. tostring(self:driverFileName())
-            .. " - the Anvil agent verified successfully.")
+            .. " - the " .. self:agentDisplayName() .. " verified successfully.")
+    end
+
+    function anvil:agentDisplayName()
+        if self._agentKind == "driverforge" then return "Driverforge Agent" end
+        return "Anvil agent"
     end
 
     -- What this driver can say about its own telemetry, for a driver that wants
@@ -1396,6 +1437,8 @@ local _M = (function()
         return {
             enabled = self._agentReady == true,
             state = state,
+            -- "anvil" or "driverforge" once an agent is bound, else nil.
+            agent = self._agentKind,
             reason = self._telemetryDisabledReason
                 or (self._unsupportedRuntime
                     and ("requires Control4 OS " .. self.MINIMUM_OS .. " or newer"))
@@ -1464,8 +1507,13 @@ local _M = (function()
         if self._verifyState ~= 'failed' then return end
 
         self:debug("Retrying agent verification (", tostring(trigger), ")")
-        self:discoverAnvilAgent()
-        if self:isAgentInstalled() then
+        -- Full discovery, so a Driverforge Agent that replaced the one that
+        -- failed is found. Never a fallback: while the failing agent is still
+        -- installed it is the one discovered, and challenged again.
+        local deviceId, kind = self:discoverAgent()
+        if deviceId and self:telemetryAccepts(kind) then
+            self.AGENT_DEVICE_ID = deviceId
+            self._agentKind = kind
             self:verifyAndStart()
         else
             -- Nothing under the agent's filename right now. verifyAndStart is
@@ -1523,6 +1571,7 @@ local _M = (function()
             mac = mac,
             agentDeviceId = tostring(self.AGENT_DEVICE_ID),
             challengerDeviceId = self._verifyChallengerId,
+            kind = self._agentKind or "anvil",
             now = os.time(),
         })
         if not verified then
@@ -1550,6 +1599,7 @@ local _M = (function()
     function anvil:discardQueue()
         self._eventQueue = Queue.new()
         self._droppedQueuedEvents = 0
+        self:discardWindows()
     end
 
     function anvil:queueItem(data)
@@ -1610,10 +1660,21 @@ local _M = (function()
             return
         end
 
-        self:debug("Sending data to anvil agent")
+        data = self:shapeForAgent(data)
+        if not data then return end
+
+        self:debug("Sending data to the agent")
+
+        -- Encoded first and on its own: a payload that cannot be encoded is
+        -- this envelope's problem, and must not read as the agent going away.
+        local encodedOk, encoded = pcall(function() return C4:JsonEncode(data) end)
+        if not encodedOk then
+            print("Anvil: could not encode an envelope: " .. tostring(encoded))
+            return
+        end
 
         local function dispatch()
-            C4:SendToDevice(self.AGENT_DEVICE_ID, self.SEND_DATA_COMMAND, { payload = C4:JsonEncode(data) }, false, false)
+            C4:SendToDevice(self.AGENT_DEVICE_ID, self.SEND_DATA_COMMAND, { payload = encoded }, false, false)
         end
 
         -- Optional debug delay: a Composer property, so its value is a STRING.
@@ -1639,6 +1700,8 @@ local _M = (function()
         end)
         if not ok then
             print("Anvil: Error sending data to agent: " .. tostring(err))
+            -- The agent may have been removed. Rebind to whatever is there now.
+            self:agentLost()
         end
 
         self:debug("Sent to agent")
@@ -1656,42 +1719,362 @@ local _M = (function()
         return false
     end
 
-    function anvil:discoverAnvilAgent()
-        if not self._hasLateInited then
-            error("discoverAnvilAgent can not be called before OnDriverLateInit")
-        end
-
-        -- Below the floor, stay out of the runtime entirely: no discovery, so
-        -- no agent, so late-init takes the same path it takes on an agent-less
-        -- controller — the buffer is discarded and nothing is retained. An
-        -- agent could not have delivered this driver's telemetry anyway.
-        if self._unsupportedRuntime then return nil end
-
-        local anvilAgentName = self._agentDriverName or self.AGENT_DRIVER_FILENAME
-        self:debug("Looking for Anvil agent using filename ", anvilAgentName)
-        local anvilAgent = C4:GetDevicesByC4iName(anvilAgentName)
-        if not anvilAgent then
-            return nil
-        end
-
-        local instanceCount = 0
-
-        for _ in pairs(anvilAgent) do
-            instanceCount = instanceCount + 1
-        end
-
-        if instanceCount == 0 then
-            return nil
-        end
-
-        for agentDeviceId in pairs(anvilAgent) do
-            self.AGENT_DEVICE_ID = agentDeviceId
-        end
-
-        self:debug("Anvil agent identified, device id: ", self.AGENT_DEVICE_ID)
-
-        return self.AGENT_DEVICE_ID
+    -- The first device installed under `filename`, or nil. Guarded: a lookup
+    -- that throws is the same as finding nothing.
+    function anvil:lookupAgentDevice(filename)
+        local ok, devices = pcall(function() return C4:GetDevicesByC4iName(filename) end)
+        if not ok or type(devices) ~= "table" then return nil end
+        local found
+        for deviceId in pairs(devices) do found = deviceId end
+        return found
     end
+
+    -- Find an agent. The Driverforge Agent wins: when it is installed the
+    -- Anvil Agent is never looked up, so a controller in production cannot
+    -- have development telemetry collected alongside it. Returns the device
+    -- id and the agent's kind ("driverforge" or "anvil"), or nil.
+    function anvil:discoverAgent()
+        if not self._hasLateInited then
+            error("discoverAgent can not be called before OnDriverLateInit")
+        end
+
+        -- Below every surface's floor, stay out of the runtime entirely: no
+        -- discovery, so no agent, so late-init takes the same path it takes on
+        -- an agent-less controller — the buffer is discarded and nothing is
+        -- retained.
+        if not Surfaces.anySupported(self._surfaces) then return nil end
+
+        local name = self._driverforgeAgentDriverName or self.DRIVERFORGE_AGENT_DRIVER_FILENAME
+        self:debug("Looking for the Driverforge Agent using filename ", name)
+        local deviceId = self:lookupAgentDevice(name)
+        if deviceId then return deviceId, "driverforge" end
+
+        name = self._agentDriverName or self.AGENT_DRIVER_FILENAME
+        self:debug("Looking for the Anvil Agent using filename ", name)
+        deviceId = self:lookupAgentDevice(name)
+        if deviceId then return deviceId, "anvil" end
+
+        return nil
+    end
+
+    -- Discover, then offer the agent to every surface that can use it.
+    -- Returns the device id and kind found, or nil.
+    function anvil:connectAgent()
+        local deviceId, kind = self:discoverAgent()
+        if deviceId then
+            Surfaces.bind(self._surfaces, deviceId, kind)
+            self:debug(kind, " agent identified, device id: ", deviceId)
+        end
+        return deviceId, kind
+    end
+
+    -- Telemetry bound to an agent after load: by the discovery loop, or after
+    -- the agent was replaced. The same handshake late-init runs, later.
+    function anvil:activateTelemetry()
+        if not self:isAgentInstalled() then return end
+        if self:runBoundarySelfTest() then
+            self:verifyAndStart()
+            self:sendLifecycle("ready")
+        end
+    end
+
+    -- The telemetry surface: the SDK's own capture, built in. It always works
+    -- with the Anvil Agent, and with the Driverforge Agent only when the
+    -- driver opted into Fleet. A driver latched off by a failed verification
+    -- counts as bound: the verification retry ladder owns its recovery, and a
+    -- failed production identity must never become a reason to go looking for
+    -- a development agent instead.
+    function anvil:telemetryAccepts(kind)
+        if kind == "anvil" then return true end
+        return kind == "driverforge" and self._fleet ~= nil
+    end
+
+    -- Give the agent back: telemetry stops, every global returns to the
+    -- driver, and nothing captured for the old agent is kept.
+    function anvil:releaseAgent()
+        cancelVerifyTimer(self)
+        cancelRetryTimer(self)
+        self._agentReady = false
+        self.AGENT_DEVICE_ID = nil
+        self._agentKind = nil
+        self._verifyState = nil
+        self._verifyNonce = nil
+        self:discardQueue()
+        self:discardWindows()
+        self:goDark()
+    end
+
+    -- === The discovery loop ===
+    --
+    -- A driver that opted into a surface needing an agent keeps looking while
+    -- none is bound, on the schedule in surfaces.lua. A driver that opted into
+    -- nothing never starts it: it discovers once at load and otherwise keeps
+    -- zero footprint.
+
+    local function cancelDiscoveryTimer(self)
+        if self._discoveryTimer then
+            pcall(function() self._discoveryTimer:Cancel() end)
+            self._discoveryTimer = nil
+        end
+    end
+
+    local function jitterSeed()
+        local ok, id = pcall(function() return C4:GetDeviceID() end)
+        if ok then return id end
+        return nil
+    end
+
+    function anvil:scheduleDiscovery()
+        cancelDiscoveryTimer(self)
+        self._discoveryStep = (self._discoveryStep or 0) + 1
+        local delay = Surfaces.delayFor(self._discoveryStep)
+        delay = delay + Surfaces.jitter(delay, jitterSeed())
+        pcall(function()
+            self._discoveryTimer = C4:SetTimer(delay, function()
+                self._discoveryTimer = nil
+                self:discoveryTick()
+            end)
+        end)
+    end
+
+    function anvil:startDiscoveryLoop()
+        if self._discoveryTimer then return end
+        if not Surfaces.needsAgent(self._surfaces) then return end
+        self:noteAgentMissing()
+        self:scheduleDiscovery()
+    end
+
+    function anvil:discoveryTick()
+        if not Surfaces.needsAgent(self._surfaces) then
+            self._discoveryStep = 0
+            return
+        end
+        local hadTelemetry = self:isAgentInstalled()
+        self:connectAgent()
+        if not hadTelemetry and self:isAgentInstalled() then
+            self:activateTelemetry()
+        end
+        if Surfaces.needsAgent(self._surfaces) then
+            self:scheduleDiscovery()
+        else
+            self._discoveryStep = 0
+            self._agentMissingNoted = false
+        end
+    end
+
+    -- Start the schedule again from its first, shortest wait: something the
+    -- driver did (an explicit check) says an agent is wanted now.
+    function anvil:wakeDiscovery()
+        if not self._hasLateInited then return end
+        cancelDiscoveryTimer(self)
+        self._discoveryStep = 0
+        self:startDiscoveryLoop()
+    end
+
+    -- A send to the agent failed, which is how the SDK learns it went away.
+    -- Every surface gives it up and the full discovery runs again at once:
+    -- the Driverforge Agent first, then the Anvil Agent. No hook, so no global
+    -- changes. A send that failed because the agent is being updated just
+    -- finds the same agent again and re-verifies it.
+    function anvil:agentLost()
+        if self._handlingAgentLoss or not self._hasLateInited then return end
+        self._handlingAgentLoss = true
+        pcall(function()
+            Surfaces.unbind(self._surfaces)
+            self:connectAgent()
+            self:activateTelemetry()
+            self:startDiscoveryLoop()
+        end)
+        self._handlingAgentLoss = false
+    end
+
+    -- Said once per absence, because a driver that asked for an agent and is
+    -- quietly waiting for one looks exactly like a broken driver.
+    function anvil:noteAgentMissing()
+        if self._agentMissingNoted then return end
+        self._agentMissingNoted = true
+        print("Driverforge Agent not found. Install it from driverforge.com/agent."
+            .. " This driver will detect it automatically.")
+    end
+
+    -- === Fleet ===
+    --
+    -- What a driver sends to the Driverforge Agent is production telemetry
+    -- from someone's home, so it is shaped at the one point every envelope
+    -- passes on its way out (dispatch, which the init-window backlog also
+    -- goes through): no per-callback events, logs only from the configured
+    -- level up, and arguments and properties redacted by name.
+
+    local LOG_LEVEL_RANK = { trace = 1, debug = 2, info = 3, warn = 4, warning = 4, error = 5, fatal = 6 }
+    anvil.LOG_LEVEL_RANK = LOG_LEVEL_RANK
+    anvil.DEFAULT_FLEET_LOG_LEVEL = "warn"
+    -- How long metric and timing samples are folded together before the
+    -- summaries go to the agent. The agent batches further before publishing.
+    anvil.WINDOW_MS = 60000
+
+    -- Normalise Driverforge:Init's `fleet` block. nil when the driver did not
+    -- opt in.
+    function anvil:configureFleet(opts)
+        if type(opts) ~= "table" then
+            self._fleet = nil
+            return
+        end
+        local level = type(opts.logLevel) == "string" and opts.logLevel:lower() or nil
+        if not LOG_LEVEL_RANK[level] then level = self.DEFAULT_FLEET_LOG_LEVEL end
+        self._fleet = {
+            logLevel = level,
+            minRank = LOG_LEVEL_RANK[level],
+            redact = Redact.extraNames(opts.redact),
+        }
+    end
+
+    local function logRank(level)
+        return LOG_LEVEL_RANK[tostring(level or ""):lower()] or LOG_LEVEL_RANK.info
+    end
+
+    -- The envelope as it should reach the bound agent, or nil to drop it.
+    function anvil:shapeForAgent(envelope)
+        local eventType = envelope.eventType
+        if self._agentKind ~= "driverforge" then
+            -- Health summaries are a Fleet signal; the Anvil Agent already has
+            -- every call as an event.
+            if eventType == "handler_timing" then return nil end
+            return envelope
+        end
+
+        local fleet = self._fleet
+        if not fleet then return nil end
+        local payload = envelope.payload or {}
+        if eventType == "event" then
+            return nil
+        elseif eventType == "log" then
+            if logRank(payload.level) < fleet.minRank then return nil end
+            if payload.args ~= nil then payload.args = Redact.value(payload.args, fleet.redact) end
+            if type(payload.message) == "string" then
+                payload.message = Redact.value(payload.message)
+            end
+        elseif eventType == "error" then
+            if payload.args ~= nil then payload.args = Redact.value(payload.args, fleet.redact) end
+            if type(payload.value) == "string" then payload.value = Redact.value(payload.value) end
+            if payload.lastLog ~= nil then payload.lastLog = Redact.value(payload.lastLog) end
+        elseif eventType == "track" then
+            if payload.properties ~= nil then
+                payload.properties = Redact.value(payload.properties, fleet.redact)
+            end
+        end
+        return envelope
+    end
+
+    -- Whether metric, timing and track samples are worth recording now:
+    -- before late-init (the agent is not known yet) or with an agent bound.
+    function anvil:samplingActive()
+        if self._instrumentationDisabled then return false end
+        if self._hasLateInited and not self:isAgentInstalled() then return false end
+        return true
+    end
+
+    local function cancelWindowTimer(self)
+        if self._windowTimer then
+            pcall(function() self._windowTimer:Cancel() end)
+            self._windowTimer = nil
+        end
+    end
+
+    -- Armed by the first sample into an empty window, so a driver recording
+    -- nothing holds no timer.
+    function anvil:armWindow()
+        if self._windowTimer then return end
+        pcall(function()
+            self._windowTimer = C4:SetTimer(self.WINDOW_MS, function()
+                self._windowTimer = nil
+                self:runSdkWork("flushWindows", function() self:flushWindows() end)
+            end)
+        end)
+    end
+
+    function anvil:discardWindows()
+        cancelWindowTimer(self)
+        self._metrics = nil
+        self._timing = nil
+    end
+
+    function anvil:flushWindows()
+        local metrics, timing = self._metrics, self._timing
+        self._metrics, self._timing = nil, nil
+        local now = C4:GetTime()
+        if metrics and not Aggregate.isEmpty(metrics) then
+            self:sendData(self:generatePayload("metric_summary", {
+                windowMs = self.WINDOW_MS,
+                bucketBounds = Aggregate.BUCKETS,
+                metrics = Aggregate.summaries(metrics),
+                droppedSeries = metrics.dropped > 0 and metrics.dropped or nil,
+                createdAt = now,
+            }))
+        end
+        if timing and not Aggregate.isTimingEmpty(timing) then
+            self:sendData(self:generatePayload("handler_timing", {
+                windowMs = self.WINDOW_MS,
+                bucketBounds = Aggregate.BUCKETS,
+                handlers = Aggregate.timingSummaries(timing),
+                createdAt = now,
+            }))
+        end
+    end
+
+    function anvil:recordHandlerTiming(name, durationMs, failed)
+        if not self:samplingActive() then return end
+        self._timing = self._timing or Aggregate.newTiming()
+        Aggregate.recordTiming(self._timing, name, durationMs, failed)
+        self:armWindow()
+    end
+
+    -- Anvil.metrics.*: fold one value into the current window.
+    function anvil:recordMetric(kind, name, value, breakdown)
+        if not self:samplingActive() then return end
+        self:runSdkWork("metric", function()
+            self._metrics = self._metrics or Aggregate.new()
+            if Aggregate.record(self._metrics, kind, name, value, breakdown) then
+                self:armWindow()
+            end
+        end)
+    end
+
+    -- Anvil:Track: one business event. Sent as it happens, attributed to the
+    -- callback in flight when there is one.
+    function anvil:track(name, properties)
+        if not self:samplingActive() then return end
+        if type(name) ~= "string" or name == "" then return end
+        self:runSdkWork("track", function()
+            local props = nil
+            -- A copy, so the driver changing its table later cannot change
+            -- what was tracked. Fleet redacts it on the way out.
+            if type(properties) == "table" then props = Redact.copy(properties) end
+            self:sendData(self:generatePayload("track", {
+                name = name:sub(1, Aggregate.MAX_NAME),
+                properties = props,
+                traceId = self._currentTraceId or randomHex(16),
+                spanId = self._currentSpanId,
+                eventName = self._currentSpanId and self._currentEventName or nil,
+                createdAt = C4:GetTime(),
+            }))
+        end)
+    end
+
+    anvil._surfaces = Surfaces.new()
+    Surfaces.register(anvil._surfaces, {
+        name = "telemetry",
+        supported = function() return not anvil._instrumentationDisabled end,
+        optedIn = function() return anvil._fleet ~= nil end,
+        accepts = function(kind) return anvil:telemetryAccepts(kind) end,
+        isBound = function()
+            return anvil.AGENT_DEVICE_ID ~= nil or anvil._verifyState == "failed"
+        end,
+        onBind = function(deviceId, kind)
+            anvil.AGENT_DEVICE_ID = deviceId
+            anvil._agentKind = kind
+        end,
+        onUnbind = function() anvil:releaseAgent() end,
+    })
 
     -- The floor check, run once as the module loads. On a runtime that has
     -- everything this is a handful of field reads and nothing changes; on one

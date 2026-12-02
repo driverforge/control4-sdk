@@ -221,7 +221,8 @@ describe('harness', function()
                 GetTime = function() return 0 end,
                 UUID = function() return 'abcdabcd-1234-5678-9abc-def012345678' end,
                 GetDriverFileName = function() return 'driver.c4z' end,
-                GetDevicesByC4iName = function()
+                GetDevicesByC4iName = function(_, name)
+                    if name ~= 'anvil-agent.c4z' then return {} end
                     return mode == 'agent present' and { [42] = {} } or {}
                 end,
             }, nil, handlers)
@@ -290,7 +291,7 @@ describe('harness', function()
     end)
 
     describe('ready lifecycle beacon', function()
-        -- C4 stub that also resolves an agent device, so discoverAnvilAgent
+        -- C4 stub that also resolves an Anvil Agent device, so discovery
         -- finds one (or not, when GetDevicesByC4iName returns empty).
         local function c4WithAgent(agentDevices)
             return {
@@ -301,7 +302,10 @@ describe('harness', function()
                     if key == 'version' then return '3.1.4' end
                     return nil
                 end,
-                GetDevicesByC4iName = function() return agentDevices end,
+                GetDevicesByC4iName = function(_, name)
+                    if name ~= 'anvil-agent.c4z' then return {} end
+                    return agentDevices
+                end,
                 SendToDevice = function() end,
                 -- The filename is no longer passed to Init; telemetry resolves
                 -- it from the runtime when it builds a payload.
@@ -400,33 +404,56 @@ describe('harness', function()
 
     describe('agent discovery target', function()
         local queried
-        local function c4(devices)
+        -- `installed` maps filename -> device id for the agents present.
+        local function c4(installed)
             return {
                 GetUniqueMAC = function() return 'AA' end,
                 GetTime = function() return 0 end,
                 UUID = function() return 'u' end,
                 GetDriverConfigInfo = function() return '1.0' end,
-                GetDevicesByC4iName = function(_, name) queried = name; return devices or { [1] = {} } end,
+                GetDevicesByC4iName = function(_, name)
+                    queried[#queried + 1] = name
+                    local id = (installed or {})[name]
+                    if id then return { [id] = {} } end
+                    return {}
+                end,
                 SendToDevice = function() end,
             }
         end
 
-        before_each(function() queried = nil end)
+        before_each(function() queried = {} end)
 
-        it('discovers the default anvil-agent.c4z when no override is given', function()
-            local Anvil, anvil = loadHarness(c4())
+        it('looks for the Driverforge Agent first, then the Anvil Agent', function()
+            local _, anvil = loadHarness(c4({ ['anvil-agent.c4z'] = 1 }))
             Driverforge:Init('drv_x')
             anvil._hasLateInited = true
-            anvil:discoverAnvilAgent()
-            assert.are.equal('anvil-agent.c4z', queried)
+            local id, kind = anvil:discoverAgent()
+            assert.are.same({ 'driverforge-agent.c4z', 'anvil-agent.c4z' }, queried)
+            assert.are.equal(1, id)
+            assert.are.equal('anvil', kind)
         end)
 
-        it('discovers opts.agentDriverName when set (e.g. a dev agent)', function()
-            local Anvil, anvil = loadHarness(c4())
-            Driverforge:Init('drv_x', { agentDriverName = 'anvil-agent-dev.c4z' })
+        it('never looks up the Anvil Agent when the Driverforge Agent is installed', function()
+            local _, anvil = loadHarness(c4({
+                ['driverforge-agent.c4z'] = 2, ['anvil-agent.c4z'] = 1,
+            }))
+            Driverforge:Init('drv_x')
             anvil._hasLateInited = true
-            anvil:discoverAnvilAgent()
-            assert.are.equal('anvil-agent-dev.c4z', queried)
+            local id, kind = anvil:discoverAgent()
+            assert.are.same({ 'driverforge-agent.c4z' }, queried)
+            assert.are.equal(2, id)
+            assert.are.equal('driverforge', kind)
+        end)
+
+        it('uses the dev filenames when set', function()
+            local _, anvil = loadHarness(c4())
+            Driverforge:Init('drv_x', {
+                agentDriverName = 'anvil-agent-dev.c4z',
+                driverforgeAgentDriverName = 'driverforge-agent-dev.c4z',
+            })
+            anvil._hasLateInited = true
+            assert.is_nil(anvil:discoverAgent())
+            assert.are.same({ 'driverforge-agent-dev.c4z', 'anvil-agent-dev.c4z' }, queried)
         end)
     end)
 
@@ -440,8 +467,10 @@ describe('harness', function()
                 GetTime = function() return 0 end,
                 UUID = function() return 'abcdabcd-1234-5678-9abc-def012345678' end,
                 GetDriverConfigInfo = function() return '1.0' end,
-                GetDevicesByC4iName = function()
-                    if installed then return { [1001] = 'anvil-agent.c4z' } end
+                GetDevicesByC4iName = function(_, name)
+                    if installed and name == 'anvil-agent.c4z' then
+                        return { [1001] = 'anvil-agent.c4z' }
+                    end
                     return nil
                 end,
                 JsonEncode = function(_, value) return value end,
@@ -588,8 +617,9 @@ describe('harness', function()
             -- wrapper must call.
             _G.ReceivedFromProxy = function() return 'current' end
 
-            -- What a valid proof on a retried challenge leads to.
-            anvil:discoverAnvilAgent()
+            -- What a valid proof on a retried challenge leads to: the retry
+            -- rediscovers the agent (as retryVerification does), then starts.
+            anvil.AGENT_DEVICE_ID, anvil._agentKind = anvil:discoverAgent()
             anvil:start()
             assert.is_true(anvil:isAgentReady())
 

@@ -21,7 +21,18 @@ Driverforge = Driverforge or {
     -- @param token: the project's driver token (`drv_` prefix). An identifier,
     --   not a credential — it names the driver, it does not authenticate it,
     --   so shipping it inside a driver is expected.
-    -- @param opts: optional configuration { logger, logMap, agentDriverName }
+    -- @param opts: optional configuration:
+    --   logger, logMap           the driver's logger, wrapped so its calls
+    --                            are forwarded (both agents)
+    --   agentDriverName          dev builds: the Anvil Agent's filename
+    --   driverforgeAgentDriverName
+    --                            dev builds: the Driverforge Agent's filename
+    --   fleet                    opt into Fleet: production telemetry through
+    --                            the Driverforge Agent. Omit it and a driver
+    --                            bound to that agent sends no telemetry at all.
+    --                            { logLevel = "warn", redact = { "pin" } }:
+    --                            the lowest level forwarded, and extra
+    --                            argument/property names to redact
     --
     -- The driver's filename is NOT a parameter: the SDK reads it from
     -- C4:GetDriverFileName() when it first needs it. A caller-supplied name
@@ -55,6 +66,8 @@ Driverforge = Driverforge or {
             -- default. SDK-internal — only affects this driver's own
             -- discovery, never forwarded to the agent.
             anvil._agentDriverName = opts.agentDriverName
+            anvil._driverforgeAgentDriverName = opts.driverforgeAgentDriverName
+            anvil:configureFleet(opts.fleet)
             if opts.logger then
                 -- Install the forwarding proxy directly on the
                 -- caller's logger so existing call sites in their
@@ -108,13 +121,60 @@ Anvil = Anvil or {
     -- A pure read: it never triggers discovery or verification.
     TelemetryStatus = function(self)
         return anvil:telemetryStatus()
-    end
+    end,
+
+    -- Record a business event: something that happened in the driver worth
+    -- counting, such as a scene recalled or a firmware update applied.
+    -- @param name: string - the event's name
+    -- @param properties: table|nil - flat details (redacted in production)
+    Track = function(self, name, properties)
+        anvil:track(name, properties)
+    end,
+
+    -- Custom metrics, summarised in memory and sent once a minute.
+    -- `breakdown` is an optional flat table of values to split a series by,
+    -- e.g. { zone = "kitchen" }.
+    metrics = {
+        -- Add to a count (default 1).
+        Increment = function(self, name, value, breakdown)
+            anvil:recordMetric("counter", name, value or 1, breakdown)
+        end,
+        -- Record the current value of something that goes up and down.
+        Gauge = function(self, name, value, breakdown)
+            anvil:recordMetric("gauge", name, value, breakdown)
+        end,
+        -- Record one measurement (a duration, a size) into a histogram.
+        Record = function(self, name, value, breakdown)
+            anvil:recordMetric("distribution", name, value, breakdown)
+        end,
+    },
 }
+
+-- Extension surfaces: first-party modules that need an agent register here,
+-- declaring their own OS floor and which agents they work with (see
+-- surfaces.lua for the contract). Returns a handle, or nil + reason.
+--   handle:Wake()      look for an agent now, restarting the schedule
+--   handle:AgentLost() a send to the agent failed; rebind
+function Driverforge:RegisterSurface(spec)
+    local Surfaces = require 'surfaces'
+    local registered, reason = Surfaces.register(anvil._surfaces, spec)
+    if not registered then return nil, reason end
+    if anvil._hasLateInited then
+        anvil:connectAgent()
+        anvil:startDiscoveryLoop()
+    end
+    return {
+        Wake = function() anvil:wakeDiscovery() end,
+        AgentLost = function() anvil:agentLost() end,
+    }
+end
 
 local function harnessOnDriverLateInit(...)
     anvil._hasLateInited = true
 
-    anvil:discoverAnvilAgent()
+    -- Driverforge Agent first, then the Anvil Agent; every surface that can
+    -- use what was found takes it.
+    anvil:connectAgent()
 
     if anvil:isAgentInstalled() then
         -- The boundary self-test runs only where instrumentation will: with
@@ -139,6 +199,10 @@ local function harnessOnDriverLateInit(...)
         anvil:discardQueue()
         anvil:goDark()
     end
+
+    -- A driver that opted into something needing an agent keeps looking for
+    -- one; a driver that opted into nothing has done its one discovery.
+    anvil:startDiscoveryLoop()
 
     -- Keep the full result list, including nils, while the lifecycle beacon
     -- runs before control returns to the caller.

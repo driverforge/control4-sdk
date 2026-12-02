@@ -1875,7 +1875,7 @@ describe('anvil', function()
         end)
 
         -- As discoveredAnvil above, but discovery is stubbed too so the retry
-        -- path (which re-runs discoverAnvilAgent) actually finds the agent.
+        -- path (which re-runs discovery) actually finds the agent.
         local function latchableAnvil(agentPresent)
             local sends, timers, prints = {}, {}, {}
             local present = agentPresent ~= false
@@ -1884,8 +1884,8 @@ describe('anvil', function()
                 GetUniqueMAC = function() return 'AA:BB:CC' end,
                 -- Verification needs a digest and nothing else off C4.
                 Hash = function() return string.rep('ab', 32) end,
-                GetDevicesByC4iName = function()
-                    if not present then return {} end
+                GetDevicesByC4iName = function(_, name)
+                    if not present or name ~= 'anvil-agent.c4z' then return {} end
                     return { [42] = 'anvil-agent' }
                 end,
                 SendToDevice = function(_, id, cmd, params)
