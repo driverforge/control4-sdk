@@ -49,7 +49,15 @@ M.PROOF_COMMAND = "AGENT_VERIFY_PROOF"
 -- announcement therefore buys an attacker one wasted round trip, not trust.
 M.READY_COMMAND = "AGENT_READY"
 M.EXPECTED_ISSUER = "https://driverforge.com"
-M.EXPECTED_AUDIENCE = "driverforge-sdk"
+-- The two agents are told apart by kind, and each kind has its own audience,
+-- so an attestation minted for one can never satisfy a challenge to the
+-- other. The Anvil Agent keeps the audience it has always had.
+M.AUDIENCES = {
+    anvil = "driverforge-sdk",
+    driverforge = "driverforge-sdk/driverforge-agent",
+}
+-- Kept for callers that predate agent kinds: the Anvil Agent's audience.
+M.EXPECTED_AUDIENCE = M.AUDIENCES.anvil
 M.TIMEOUT_MS = 10000
 
 -- Backstop retry ladder for a driver latched off by a failed verification.
@@ -104,8 +112,16 @@ local function b64urlDecode(input)
 end
 
 -- Verify the cloud-signed attestation JWT against the embedded root.
+-- `expectedKind` is the kind of agent this SDK discovered (by filename):
+-- "anvil" or "driverforge", defaulting to "anvil". An attestation without an
+-- `agent` claim predates agent kinds and is read as "anvil", so a Driverforge
+-- Agent is only ever trusted on an attestation minted for that kind.
 -- Returns the claims table, or nil + reason.
-function M.verifyAttestation(jwt, expectedMac, now)
+function M.verifyAttestation(jwt, expectedMac, now, expectedKind)
+    expectedKind = expectedKind or "anvil"
+    local expectedAudience = M.AUDIENCES[expectedKind]
+    if not expectedAudience then return nil, "unknown agent kind" end
+
     if type(jwt) ~= "string" or jwt == "" then return nil, "missing attestation" end
 
     local headerB64, claimsB64, sigB64 = jwt:match("^([^%.]+)%.([^%.]+)%.([^%.]+)$")
@@ -134,7 +150,12 @@ function M.verifyAttestation(jwt, expectedMac, now)
     end
 
     if claims.iss ~= M.EXPECTED_ISSUER then return nil, "attestation issuer mismatch" end
-    if claims.aud ~= M.EXPECTED_AUDIENCE then return nil, "attestation audience mismatch" end
+    if claims.aud ~= expectedAudience then return nil, "attestation audience mismatch" end
+    local attestedKind = claims.agent
+    if attestedKind == nil then attestedKind = "anvil" end
+    if attestedKind ~= expectedKind then
+        return nil, "attestation is for a different kind of agent"
+    end
     if type(claims.exp) ~= "number" or now >= claims.exp then return nil, "attestation expired" end
     if expectedMac == nil or claims.sub ~= expectedMac then
         return nil, "attestation is for a different controller"
@@ -166,8 +187,8 @@ end
 
 -- Full proof check. `proof` is the agent's reply; `expected` carries what
 -- this SDK knows independently: the nonce it minted, the local controller
--- MAC, the device id it challenged, its own device id, and the current
--- time. Returns true, or nil + reason.
+-- MAC, the device id it challenged, its own device id, the kind of agent it
+-- discovered, and the current time. Returns true, or nil + reason.
 function M.verifyProof(proof, expected)
     if type(proof) ~= "table" then return nil, "malformed proof" end
     if proof.protocol ~= M.PROTOCOL then return nil, "protocol mismatch" end
@@ -179,7 +200,8 @@ function M.verifyProof(proof, expected)
         return nil, "proof from a different device"
     end
 
-    local claims, reason = M.verifyAttestation(proof.attestation, expected.mac, expected.now)
+    local claims, reason = M.verifyAttestation(proof.attestation, expected.mac, expected.now,
+        expected.kind)
     if not claims then return nil, reason end
 
     -- The challenge must be signed by the attested key, over the

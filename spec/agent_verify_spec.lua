@@ -200,6 +200,71 @@ describe('agent_verify', function()
             assert.are.equal('attestation audience mismatch', reason)
         end)
 
+        describe('agent kind', function()
+            local DF_AUD = 'driverforge-sdk/driverforge-agent'
+
+            it('reads an attestation without an agent claim as the Anvil Agent', function()
+                local proof, expected = mintProof()
+                expected.kind = 'anvil'
+                assert.is_true(AgentVerify.verifyProof(proof, expected))
+            end)
+
+            it('defaults the expected kind to the Anvil Agent', function()
+                local proof, expected = mintProof()
+                assert.is_true(AgentVerify.verifyProof(proof, expected))
+            end)
+
+            it('accepts a Driverforge Agent attestation for a Driverforge Agent', function()
+                local proof, expected = mintProof(nil, nil, mintAttestation(
+                    goodClaims({ agent = 'driverforge', aud = DF_AUD })))
+                expected.kind = 'driverforge'
+                assert.is_true(AgentVerify.verifyProof(proof, expected))
+            end)
+
+            it('rejects a claimless (Anvil) attestation from a Driverforge Agent', function()
+                local proof, expected = mintProof(nil, nil, mintAttestation(
+                    goodClaims({ aud = DF_AUD })))
+                expected.kind = 'driverforge'
+                local ok, reason = AgentVerify.verifyProof(proof, expected)
+                assert.is_nil(ok)
+                assert.are.equal('attestation is for a different kind of agent', reason)
+            end)
+
+            it('rejects an Anvil Agent attestation answering a Driverforge challenge', function()
+                local proof, expected = mintProof()
+                expected.kind = 'driverforge'
+                local ok, reason = AgentVerify.verifyProof(proof, expected)
+                assert.is_nil(ok)
+                assert.are.equal('attestation audience mismatch', reason)
+            end)
+
+            it('rejects a Driverforge Agent attestation answering an Anvil challenge', function()
+                local proof, expected = mintProof(nil, nil, mintAttestation(
+                    goodClaims({ agent = 'driverforge', aud = DF_AUD })))
+                expected.kind = 'anvil'
+                local ok, reason = AgentVerify.verifyProof(proof, expected)
+                assert.is_nil(ok)
+                assert.are.equal('attestation audience mismatch', reason)
+            end)
+
+            it('rejects a kind claim that disagrees with the audience', function()
+                local proof, expected = mintProof(nil, nil, mintAttestation(
+                    goodClaims({ agent = 'anvil', aud = DF_AUD })))
+                expected.kind = 'driverforge'
+                local ok, reason = AgentVerify.verifyProof(proof, expected)
+                assert.is_nil(ok)
+                assert.are.equal('attestation is for a different kind of agent', reason)
+            end)
+
+            it('rejects an unknown expected kind', function()
+                local proof, expected = mintProof()
+                expected.kind = 'other'
+                local ok, reason = AgentVerify.verifyProof(proof, expected)
+                assert.is_nil(ok)
+                assert.are.equal('unknown agent kind', reason)
+            end)
+        end)
+
         it('rejects an attestation for a different controller', function()
             local proof, expected = mintProof(nil, nil,
                 mintAttestation(goodClaims({ sub = '11:22:33:44:55:66' })))
