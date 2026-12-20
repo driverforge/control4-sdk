@@ -1,3 +1,4 @@
+local control4 = require 'spec.support.control4'
 describe('harness', function()
     local function clearAnvilModules()
         -- The harness defines a global for every known handler; clear them
@@ -29,7 +30,7 @@ describe('harness', function()
     local function loadHarness(c4Overrides, properties, handlers)
         clearAnvilModules()
         for name, handler in pairs(handlers or {}) do _G[name] = handler end
-        _G.C4 = c4Overrides or {
+        _G.C4 = control4.load(c4Overrides or {
             GetUniqueMAC = function() return 'AA:BB:CC' end,
             GetTime = function() return 0 end,
             GetDriverConfigInfo = function(_, key)
@@ -37,7 +38,7 @@ describe('harness', function()
                 return nil
             end,
             UUID = function() return 'uuid' end,
-        }
+        })
         _G.Properties = properties or { ['Anvil Debug Logging'] = 'Off' }
 
         require 'harness'
@@ -362,7 +363,7 @@ describe('harness', function()
             clearAnvilModules()
             -- Defined before the harness loads, as in a real driver file.
             _G.OnDriverLateInit = function() error('init exploded') end
-            _G.C4 = c4WithAgent({ [42] = {} })
+            _G.C4 = control4.load(c4WithAgent({ [42] = {} }))
             _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
             require 'harness'
             _G.Driverforge:Init('drv_x')
@@ -551,7 +552,7 @@ describe('harness', function()
             local before = {}
             for name, fn in pairs(driverHandlers) do before[name] = fn end
             local c4 = lateAgentC4({})  -- agent never installed
-            _G.C4 = c4
+            _G.C4 = control4.load(c4)
             _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
             require 'harness'
             local anvil = package.loaded.client
@@ -700,12 +701,12 @@ describe('harness', function()
             local driverSaw = {}
             -- Driver defines its own ExecuteCommand before requiring the SDK.
             _G.ExecuteCommand = function(cmd, params) table.insert(driverSaw, cmd) end
-            _G.C4 = {
+            _G.C4 = control4.load({
                 GetUniqueMAC = function() return 'AA' end,
                 GetTime = function() return 0 end,
                 UUID = function() return 'abcdabcd-1234-5678-9abc-def012345678' end,
                 GetDriverConfigInfo = function() return '1.0' end,
-            }
+            })
             _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
             require 'harness'
 
@@ -879,7 +880,7 @@ describe('harness', function()
             local sent = {}
             local c4, installAgent = lateAgentC4(sent)
             installAgent()  -- agent present from the start
-            _G.C4 = c4
+            _G.C4 = control4.load(c4)
             _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
             require 'harness'
 
@@ -972,7 +973,7 @@ describe('harness', function()
             local seen
             -- Defined before the harness loads, as in a real driver file.
             _G.OnDriverAdded = function(id) seen = id; return 'ret:' .. id end
-            _G.C4 = belowFloorC4()
+            _G.C4 = control4.load(belowFloorC4())
             _G.Properties = { ['Anvil Debug Logging'] = 'Off' }
             quietly(function() require 'harness' end)
 

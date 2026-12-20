@@ -5,7 +5,8 @@
 #
 # Reproduce either locally — the commands are the same ones CI runs:
 #
-#   busted spec/
+#   busted --lua=lua spec/
+#   busted --lua=luajit spec/
 #   ./bin/build
 #
 # Both run in ghcr.io/driverforge/anvil-lua, the public driver-CI toolchain
@@ -27,7 +28,13 @@ steps:
           image: ghcr.io/driverforge/anvil-lua:1.0.0
           environment:
             - HOME=/tmp
-    command: busted spec/
+    command: |
+      set -eu
+      apt-get update -qq
+      apt-get install -y --no-install-recommends libexpat1-dev libzip-dev luajit
+      luarocks install driverforge/control4-harness
+      busted --lua=lua spec/
+      busted --lua=luajit spec/
 
   - label: ':hammer: Build'
     key: build

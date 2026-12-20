@@ -23,19 +23,20 @@ MIT licensed.
 
 ### Lua compatibility
 
-The SDK targets the **Control4 runtime: stock LuaJIT** — not vanilla Lua 5.1, and not a `LUA52COMPAT` build. That means:
+The SDK test suite runs on PUC Lua 5.1 and LuaJIT. Director selects LuaJIT for
+drivers with `jit="1"` in `driver.xml`. The SDK passes handler arguments
+through closures inside `xpcall` and uses positional arguments for telemetry
+when parameter names are unavailable. Use the Lua 5.1 spelling `unpack` in
+driver code. The test runner can alias it to `table.unpack`, which was absent
+on the controller.
 
-- LuaJIT's always-on 5.2 features are relied upon: `xpcall(f, handler, ...)` with arguments (silently dropped on vanilla 5.1) and `debug.getlocal(func, i)` with a function argument (errors on vanilla 5.1)
-- the opt-in 5.2 library aliases are **absent**: use the 5.1 spellings — `unpack`, not `table.unpack`, which is nil on the controller
-
-Contributions must hold to that intersection. Beware that busted's dependency chain aliases `table.unpack = unpack` at spec time, so a stray `table.unpack` passes the test suite and still crashes on the controller — specs covering vararg plumbing should nil the alias first (see the `SetTimer` specs).
-
-With Lua 5.1 (or LuaJIT) and [LuaRocks](https://luarocks.org) installed, add the test runner:
+With Lua 5.1 (or LuaJIT) and [LuaRocks](https://luarocks.org) 3 or later installed, add the test dependencies. Install the Expat, OpenSSL and libzip development headers first.
 
 ```sh
 luarocks install busted
 luarocks install lua-cjson
 luarocks install openssl
+luarocks install driverforge/control4-harness
 ```
 
 ### Build
@@ -49,7 +50,8 @@ If [`squish`](https://github.com/LuaDist/squish) isn't on your `PATH`, `bin/buil
 ### Test
 
 ```sh
-busted spec/
+busted --lua=lua spec/
+busted --lua=luajit spec/
 ```
 
 Pass a path to run a single spec file.

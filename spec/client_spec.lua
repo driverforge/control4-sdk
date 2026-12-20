@@ -1,8 +1,11 @@
+local control4 = require 'spec.support.control4'
 local withDebugStubs = require 'spec.support.with_debug_stubs'
 describe('anvil', function()
     -- C4 globals aren't loaded in the spec runner. Stub the calls anvil.lua
     -- actually makes during the codepaths under test (mostly GetUniqueMAC
     -- for the controller tag and GetTime for createdAt timestamps).
+    local controller
+
     local function stubC4(overrides)
         local c4 = {
             GetUniqueMAC = function() return 'AA:BB:CC' end,
@@ -12,7 +15,7 @@ describe('anvil', function()
             UUID = function(_, _) return 'abcdabcd-1234-5678-9abc-def012345678' end,
         }
         for k, v in pairs(overrides or {}) do c4[k] = v end
-        _G.C4 = c4
+        _G.C4, controller = control4.load(c4)
     end
 
     local function freshAnvil()
@@ -233,7 +236,7 @@ describe('anvil', function()
 
         it('auto-generates an errorId when not supplied', function()
             local anvil = freshAnvil()
-            _G.C4.UUID = function() return 'auto-uuid' end
+            control4.mock(controller, 'UUID', function() return 'auto-uuid' end)
 
             local envelope = anvil:generateErrorPayload(nil, 'trace-1', 'span-1', 'X', {}, 'msg', nil)
 
@@ -648,12 +651,12 @@ describe('anvil', function()
             local calls = 0
             -- A sink whose own logging re-enters the reporter must not loop.
             local realLog = C4.ErrorLog
-            C4.ErrorLog = function(_, _)
+            control4.mock(controller, 'ErrorLog', function(_, _)
                 calls = calls + 1
                 anvil:reportSdkFault('reentrant', 'boom')  -- would loop without the guard
-            end
+            end)
             anvil:reportSdkFault('outer', 'boom')
-            C4.ErrorLog = realLog
+            control4.mock(controller, 'ErrorLog', realLog)
             assert.are.equal(1, calls)
         end)
 
@@ -1345,8 +1348,8 @@ describe('anvil', function()
             -- Simulate the agent being installed but not yet ready. Capture
             -- the C4:SendToDevice call that anvil.sendData makes after the
             -- queue is drained.
-            _G.C4.SendToDevice = function(_, _, _, params) table.insert(sent, params) end
-            _G.C4.JsonEncode = function(_, value) return tostring(value) end
+            control4.mock(controller, 'SendToDevice', function(_, _, _, params) table.insert(sent, params) end)
+            control4.mock(controller, 'JsonEncode', function(_, value) return tostring(value) end)
             _G.Properties = {}
 
             anvil:sendData({ payload = 'hello' })
@@ -1368,8 +1371,8 @@ describe('anvil', function()
             -- Capture whatever JSON the SDK actually sends to the agent so
             -- we can introspect the payload shape.
             local lastEncoded
-            _G.C4.JsonEncode = function(_, value) lastEncoded = value; return 'stub-json' end
-            _G.C4.SendToDevice = function(_, _, _, params) table.insert(sent, params) end
+            control4.mock(controller, 'JsonEncode', function(_, value) lastEncoded = value; return 'stub-json' end)
+            control4.mock(controller, 'SendToDevice', function(_, _, _, params) table.insert(sent, params) end)
             _G.Properties = {}
 
             anvil._clientOptions = {
@@ -1449,11 +1452,11 @@ describe('anvil', function()
             -- Director-side C4:SetTimer: fire the callback immediately with a
             -- timer handle, forwarding any extra registration args, and return
             -- the handle — the contract anvil:setTimer wraps.
-            _G.C4.SetTimer = function(_, _, callback, ...)
+            control4.mock(controller, 'SetTimer', function(_, _, callback, ...)
                 local handle = { id = 'timer-1' }
                 callback(handle, ...)
                 return handle
-            end
+            end)
         end)
 
         after_each(function()
@@ -1537,7 +1540,7 @@ describe('anvil', function()
         it('bypasses capture at callback time when instrumentation is inactive', function()
             local anvil = freshAnvil()
             local callback
-            C4.SetTimer = function(_, _, fn) callback = fn end
+            control4.mock(controller, 'SetTimer', function(_, _, fn) callback = fn end)
             anvil:setTimer(50, function() error('driver failure', 0) end)
             anvil._hasLateInited = true
             anvil.isAgentInstalled = function() return false end
@@ -1595,7 +1598,7 @@ describe('anvil', function()
             anvil._hasLateInited = true
             anvil.isAgentInstalled = function() return false end
             local scheduled, sent
-            C4.SetTimer = function(_, _, fn) scheduled = fn end
+            control4.mock(controller, 'SetTimer', function(_, _, fn) scheduled = fn end)
             anvil.sendData = function(_, payload) sent = payload end
             local calls = 0
             local function driverCallback() error('later failure', 0) end
@@ -1631,10 +1634,10 @@ describe('anvil', function()
             -- Director-side stub that consumes the callback's returns, as
             -- the real dispatcher may.
             local n, vals
-            _G.C4.SetTimer = function(_, _, callback)
+            control4.mock(controller, 'SetTimer', function(_, _, callback)
                 n = select('#', callback({ id = 'timer-1' }))
                 vals = { callback({ id = 'timer-1' }) }
-            end
+            end)
 
             anvil:setTimer(50, function()
                 return 'first', nil, 3
@@ -1687,8 +1690,8 @@ describe('anvil', function()
 
             -- Drain: the survivors are the NEWEST three, in order.
             local sent = {}
-            _G.C4.SendToDevice = function(_, _, _, params) table.insert(sent, params) end
-            _G.C4.JsonEncode = function(_, value) return value end
+            control4.mock(controller, 'SendToDevice', function(_, _, _, params) table.insert(sent, params) end)
+            control4.mock(controller, 'JsonEncode', function(_, value) return value end)
             _G.Properties = {}
             anvil:start()
 
@@ -2064,7 +2067,7 @@ describe('anvil', function()
 
         it('arms no ladder when the runtime cannot verify at all', function()
             local anvil, _, timers = latchableAnvil()
-            _G.C4.GetDeviceID = function() error('no device id') end
+            control4.mock(controller, 'GetDeviceID', function() error('no device id') end)
 
             anvil:verifyAndStart()
 

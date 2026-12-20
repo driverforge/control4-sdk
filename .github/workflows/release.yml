@@ -66,10 +66,13 @@ jobs:
         # attestation specs self-gate and every real-crypto test silently
         # skips. It is a spec-only dependency — the SDK itself has none.
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libexpat1-dev libzip-dev luajit
           luarocks install busted
           luarocks install lua-cjson
           luarocks install lbase64
           luarocks install openssl
+          luarocks install driverforge/control4-harness
 
       - name: Validate version format
         run: |
@@ -88,7 +91,9 @@ jobs:
           fi
 
       - name: Run tests
-        run: busted spec/
+        run: |
+          busted --lua=lua spec/
+          busted --lua=luajit spec/
 
       - name: Build
         run: ./bin/build

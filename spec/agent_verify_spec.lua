@@ -13,6 +13,7 @@ if not hasOpenssl then
 end
 
 local cjson = require 'cjson'
+local control4 = require 'spec.support.control4'
 
 describe('agent_verify', function()
     local AgentVerify = require 'agent_verify'
@@ -126,14 +127,7 @@ describe('agent_verify', function()
     before_each(function()
         -- The trusted root, keyed by the kid the test attestations carry.
         AgentVerify.ROOT_PUBLIC_KEYS = TRUSTED_ROOT
-        _G.C4 = {
-            Base64Decode = function(_, s) return openssl.base64(s, false) end,
-            JsonDecode = function(_, s) return cjson.decode(s) end,
-            -- The only firmware call the verify path makes now.
-            Hash = function(_, _, data, _)
-                return openssl.digest.digest('sha256', data, false)
-            end,
-        }
+        _G.C4 = control4.load()
     end)
 
     after_each(function()

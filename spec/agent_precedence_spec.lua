@@ -1,3 +1,4 @@
+local control4 = require 'spec.support.control4'
 -- Agent precedence, opt-in surfaces, the discovery loop and Fleet shaping.
 describe('agent precedence and surfaces', function()
     local AgentVerify = require 'agent_verify'
@@ -18,7 +19,7 @@ describe('agent precedence and surfaces', function()
     local function controller(env)
         env.installed = env.installed or {}
         env.timers, env.sends = {}, {}
-        _G.C4 = {
+        _G.C4 = control4.load({
             GetUniqueMAC = function() return 'AA:BB:CC' end,
             GetTime = function() return 1000 end,
             GetDeviceID = function() return 77 end,
@@ -42,7 +43,7 @@ describe('agent precedence and surfaces', function()
                 table.insert(env.timers, t)
                 return t
             end,
-        }
+        })
         _G.Properties = {}
         return env
     end
