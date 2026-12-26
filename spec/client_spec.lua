@@ -163,6 +163,25 @@ describe('anvil', function()
             assert.is_nil(envelope.payload.errorMessage)
         end)
 
+        it('records the running driver instance when Director supplies it', function()
+            stubC4({ GetDeviceID = function() return 42 end })
+            local anvil = freshAnvil()
+            local event = anvil:generateEventPayload(
+                'trace-1', 'span-1', 'ExecuteCommand', { 'START' },
+                100, 105, 5, true
+            )
+            assert.are.equal('42', event.payload.tags.driverDeviceId)
+
+            local readDuringInit = false
+            stubC4({ GetDeviceID = function() readDuringInit = true end })
+            event = anvil:generateEventPayload(
+                'trace-2', 'span-2', 'OnDriverInit', {},
+                100, 105, 5, true
+            )
+            assert.is_nil(event.payload.tags.driverDeviceId)
+            assert.is_false(readDuringInit)
+        end)
+
         it('marks status error and threads errorId through', function()
             local anvil = freshAnvil()
             anvil._errorMessages['trace-1'] = 'boom'

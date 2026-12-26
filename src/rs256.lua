@@ -21,6 +21,14 @@
 -- Modular exponentiation is Montgomery (CIOS), which needs no division; the
 -- whole verification is ~600k limb operations, paid once per exchange.
 
+-- Never compiled by LuaJIT. Its compiler can fall into a state where compiled
+-- code runs hundreds of times slower than the interpreter: on controllers in
+-- that state a 4096-bit verify took 50 seconds and starved Director, until the
+-- controller restarted. Interpreted, the same verify takes a fraction of a
+-- second whatever state the compiler is in. Applies to this file's functions
+-- only; a runtime without LuaJIT has no jit table and skips it.
+if type(jit) == "table" and type(jit.off) == "function" then jit.off(true, true) end
+
 local M = {}
 
 local BITS = 24

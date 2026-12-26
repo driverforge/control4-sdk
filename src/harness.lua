@@ -27,6 +27,11 @@ Driverforge = Driverforge or {
     --   agentDriverName          dev builds: the Anvil Agent's filename
     --   driverforgeAgentDriverName
     --                            dev builds: the Driverforge Agent's filename
+    --   forwardInvocation,       set only by `driverforge run`'s stand-in
+    --   forwardedHandlers        driver: hands each verified call, set or
+    --                            property change, and each call to one of the
+    --                            forwarded handler globals, to the driver
+    --                            running on the developer's machine
     --   fleet                    opt into Fleet: production telemetry through
     --                            the Driverforge Agent. Omit it and a driver
     --                            bound to that agent sends no telemetry at all.
@@ -71,6 +76,14 @@ Driverforge = Driverforge or {
             -- discovery, never forwarded to the agent.
             anvil._agentDriverName = opts.agentDriverName
             anvil._driverforgeAgentDriverName = opts.driverforgeAgentDriverName
+            if type(opts.forwardInvocation) == "function" then
+                anvil._forwardInvocation = opts.forwardInvocation
+                if type(opts.forwardedHandlers) == "table" then
+                    local set = {}
+                    for _, handlerName in ipairs(opts.forwardedHandlers) do set[handlerName] = true end
+                    anvil._forwardedHandlers = set
+                end
+            end
             anvil:configureFleet(opts.fleet)
             if opts.logger then
                 -- Install the forwarding proxy directly on the
@@ -181,10 +194,13 @@ end
 
 local function harnessOnDriverLateInit(...)
     anvil._hasLateInited = true
+    -- Director has filled Properties by now, and runs late init again after
+    -- a driver update, so this is where the SDK learns the starting values.
+    anvil:runSdkWork("property-snapshot", function() anvil:snapshotProperties() end)
 
     -- Driverforge Agent first, then the Anvil Agent; every surface that can
     -- use what was found takes it.
-    anvil:connectAgent()
+    local _, agentKind = anvil:connectAgent()
 
     if anvil:isAgentInstalled() then
         -- The boundary self-test runs only where instrumentation will: with
@@ -219,6 +235,11 @@ local function harnessOnDriverLateInit(...)
     local results = pack(pcall(anvil.instrument, anvil,
         'OnDriverLateInit', anvil.EventHandlers.OnDriverLateInit, ...))
 
+    -- After the driver's own late init, which may open its connections, put
+    -- back any connection address set through the Anvil Agent that the
+    -- restart undid. No agent, or a production one, changes nothing.
+    anvil:runSdkWork("connection-restore", function() anvil:restoreConnections(agentKind) end)
+
     -- Tell the agent this driver has finished coming up. Gated on the agent
     -- being installed: without an agent the beacon would queue forever (the
     -- queue is only drained by start(), which we just skipped). Fired after
@@ -235,9 +256,15 @@ local function harnessOnDriverLateInit(...)
     return unpack(results, 2, results.n)
 end
 
+-- Director changes Properties before it calls OnPropertyChanged, so the
+-- value the property changed from comes from the SDK's own snapshot.
 local function harnessOnPropertyChanged(sProperty, ...)
     anvil:refreshDebugCache(sProperty)
-    return anvil:instrument('OnPropertyChanged', anvil.EventHandlers.OnPropertyChanged, sProperty, ...)
+    local invocation = {}
+    anvil:runSdkWork("property-change", function()
+        invocation.context = anvil:propertyChangeContext(sProperty, Properties and Properties[sProperty])
+    end)
+    return anvil:instrumentWithTrace(invocation, 'OnPropertyChanged', anvil.EventHandlers.OnPropertyChanged, sProperty, ...)
 end
 
 -- The agent's verification proof arrives as an ExecuteCommand invocation, so

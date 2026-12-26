@@ -156,3 +156,21 @@ describe('rs256', function()
         end)
     end)
 end)
+
+describe('rs256 under LuaJIT', function()
+    local realJit = _G.jit
+    after_each(function() _G.jit = realJit end)
+
+    it('turns the JIT off for its own functions, which run fast interpreted', function()
+        local calls = {}
+        _G.jit = { off = function(...) calls[#calls + 1] = { ... } end }
+        local module = assert(loadfile('src/rs256.lua'))()
+        assert.are.same({ { true, true } }, calls)
+        assert.is_function(module.verify)
+    end)
+
+    it('loads on a runtime without LuaJIT', function()
+        _G.jit = nil
+        assert.is_function(assert(loadfile('src/rs256.lua'))().verify)
+    end)
+end)

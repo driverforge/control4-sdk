@@ -279,6 +279,23 @@ local HANDLER_NAMES = {
     'OnDriverRemovedFromProject',
 }
 
+-- Every handler name, as a set.
+local HANDLER_NAME_SET = {}
+for _, name in ipairs(HANDLER_NAMES) do HANDLER_NAME_SET[name] = true end
+
+-- Lua's own global functions. A call names a driver function, never one of
+-- these, so a mistyped or hostile name can't reach loadstring or require.
+local LUA_BUILTINS = {
+    assert = true, collectgarbage = true, dofile = true, error = true,
+    gcinfo = true, getfenv = true, getmetatable = true, ipairs = true,
+    load = true, loadfile = true, loadstring = true, module = true,
+    newproxy = true, next = true, pairs = true, pcall = true, print = true,
+    rawequal = true, rawget = true, rawlen = true, rawset = true,
+    require = true, select = true, setfenv = true, setmetatable = true,
+    tonumber = true, tostring = true, type = true, unpack = true,
+    xpcall = true,
+}
+
 -- The driver's own handlers, captured before the harness replaces the
 -- globals. Unimplemented names are simply absent.
 local function captureDriverHandlers()
@@ -316,6 +333,12 @@ local _M = (function()
         _agentDriverName = nil,
         -- The same, for the Driverforge Agent (opts.driverforgeAgentDriverName).
         _driverforgeAgentDriverName = nil,
+        -- Under `driverforge run`, where verified invocations go instead of
+        -- the driver's own functions (opts.forwardInvocation).
+        _forwardInvocation = nil,
+        -- The handler globals run's stub forwards to the developer's machine
+        -- (opts.forwardedHandlers): their calls go the same way.
+        _forwardedHandlers = nil,
         -- Which kind of agent telemetry is bound to: "anvil" or "driverforge".
         -- Everything that differs between the two keys off this, never off a
         -- filename.
@@ -323,6 +346,9 @@ local _M = (function()
         -- Normalised `fleet` options when the driver opted into Fleet, nil
         -- otherwise. Without it a Driverforge Agent receives no telemetry.
         _fleet = nil,
+        -- Property values as of the last change the SDK saw (see
+        -- snapshotProperties), nil until late init.
+        _propertyValues = nil,
         _eventLastLogs = {},
         _eventStacktraces = {},
         _errorMessages = {},
@@ -363,6 +389,33 @@ local _M = (function()
 
     function anvil:initDebugCache()
         self._debugEnabled = (Properties["Anvil Debug Logging"] == "On")
+    end
+
+    -- Copy every property's current value. OnPropertyChanged fires after
+    -- Director has changed Properties, so this copy is the only record of the
+    -- value a property changed from.
+    function anvil:snapshotProperties()
+        local values = {}
+        if type(Properties) == "table" then
+            for name, value in pairs(Properties) do values[name] = value end
+        end
+        self._propertyValues = values
+    end
+
+    -- An OnPropertyChanged event's context: the property's previous and new
+    -- values. A property whose name looks secret has both values redacted.
+    -- `from` overrides the snapshot when the caller read it before changing
+    -- the property; the snapshot then moves to the new value. A property the
+    -- snapshot never saw has no `from`.
+    function anvil:propertyChangeContext(name, to, from)
+        local values = self._propertyValues
+        if from == nil and values then from = values[name] end
+        if values then values[name] = to end
+        if Redact.isSecretName(name, self._fleet and self._fleet.redact) then
+            if from ~= nil then from = Redact.REDACTED end
+            if to ~= nil then to = Redact.REDACTED end
+        end
+        return { property = { name = name, from = Redact.copy(from), to = Redact.copy(to) } }
     end
 
     function anvil:refreshDebugCache(propertyName)
@@ -690,10 +743,9 @@ local _M = (function()
 
     -- Build a table mapping parameter names to argument values
     -- Falls back to numeric indices if names unavailable
-    local function buildNamedArgs(func, args)
-        local paramNames = getFunctionParameters(func)
-
-        if not paramNames then
+    -- Maps args onto paramNames, the function's parameters in order.
+    local function nameArgs(paramNames, args)
+        if not paramNames or #paramNames == 0 then
             return args  -- Return numeric-indexed as-is
         end
 
@@ -712,7 +764,11 @@ local _M = (function()
             namedArgs[i] = args[i]
         end
 
-        return namedArgs
+        return namedArgs, paramNames
+    end
+
+    local function buildNamedArgs(func, args)
+        return nameArgs(getFunctionParameters(func), args)
     end
 
     -- Handlers whose arguments and return values must never appear in telemetry
@@ -876,6 +932,10 @@ local _M = (function()
     end
 
     function anvil:instrument(name, func, ...)
+        return self:instrumentWithTrace(nil, name, func, ...)
+    end
+
+    function anvil:instrumentWithTrace(invocation, name, func, ...)
         -- Fail-open: the init boundary self-test found instrumentation unsafe
         -- on this runtime, so forward the call raw and emit nothing. A direct
         -- call preserves args/returns/errors exactly, so the driver runs as if
@@ -902,7 +962,19 @@ local _M = (function()
 
         -- Each C4 entry-point invocation is a trace root. traceId
         -- is the event's correlation key (1:1); spanId is its root span.
-        local traceId = randomHex(16)
+        local traceId = invocation and invocation.traceId or randomHex(16)
+        local replayOf = invocation and invocation.replayOf
+        -- What the SDK knows about the call beyond its arguments, such as a
+        -- property's previous value. Telemetry only: the handler never sees it.
+        local context = invocation and invocation.context
+        -- Under driverforge run a forwarded callback runs on the developer's
+        -- machine: record it when that machine answers, as an invocation is.
+        if isImplemented and not invocation and self._forwardInvocation
+            and self._forwardedHandlers and self._forwardedHandlers[name] then
+            self:forwardInvocation({ traceId = traceId }, name, pack(...))
+            return
+        end
+
         local spanId = randomHex(8)
 
         self:debug(name, " being wrapped by Anvil collector (Trace ID: ", traceId, ")")
@@ -912,7 +984,9 @@ local _M = (function()
             local now = C4:GetTime()
             local rawArgs = { ... }
             local payloadArgs = isSensitive and "[REDACTED]" or rawArgs
-            self:sendData(self:generateEventPayload(traceId, spanId, name, payloadArgs, now, now, 0, true, nil, nil, nil, nil, false))
+            local envelope = self:generateEventPayload(traceId, spanId, name, payloadArgs, now, now, 0, true, nil, nil, nil, nil, false, replayOf)
+            envelope.payload.context = context
+            self:sendData(envelope)
             return
         end
 
@@ -972,61 +1046,12 @@ local _M = (function()
         -- NOT emit a second error report for the same throw.
         self:runSdkWork("instrument:" .. name, function()
             self:debug("Finished executing wrapped function ", name, " (", endTime - startTime, "ms)")
-
-            if not success and not isReraise then
-                if caughtStack then
-                    self:traceback(traceId, caughtError, caughtStack)
-                else
-                    -- Stack capture failed (SDK-internal); still report the
-                    -- error, just without frames.
-                    self._errorMessages[traceId] = errorText(caughtError)
-                    self._eventStacktraces[traceId] = failedTrace()
-                end
-            end
-
-            -- Named args are derived HERE (telemetry-only): introspecting the
-            -- handler's parameters can throw, and that must never delay or
-            -- corrupt the driver call. A plain array (no pack .n key) keeps the
-            -- wire args byte-identical to the prior { ... } form. Redaction
-            -- applies to telemetry only — the real args already reached func.
-            local plainArgs = {}
-            for i = 1, callArgs.n do plainArgs[i] = callArgs[i] end
-            local payloadArgs = isSensitive and "[REDACTED]" or buildNamedArgs(func, plainArgs)
-
-            -- Pre-generate errorId if there's an error (for bidirectional linking)
-            local errorId = nil
-            if not success and not isReraise then
-                errorId = C4:UUID("RANDOM")
-            end
-
-            -- Explicit branch, not `isSensitive and nil or result`: with a nil
-            -- middle operand that idiom always yields the result, which shipped
-            -- the sensitive handler's return value onto the wire.
-            local payloadResult = result
-            if isSensitive then payloadResult = nil end
-
-            -- The handler's complete return list for the wire, as a dense array
-            -- of one-field boxes ({ value = v }; nil boxes to {}) — a Lua table
-            -- cannot hold nil and a sparse array does not JSON-encode
-            -- predictably, so boxing is what keeps arity and embedded nils
-            -- intact through any encoder. `result` (first value) stays alongside
-            -- for ingest back-compat.
-            local payloadResults = nil
-            if success and not isSensitive then
-                payloadResults = {}
-                for i = 2, results.n do
-                    payloadResults[i - 1] = { value = results[i] }
-                end
-            end
-
-            self:sendData(self:generateEventPayload(traceId, spanId, name, payloadArgs, startTime, endTime, endTime - startTime, success, payloadResult, payloadResults, nil, errorId, true))
-
-            if not success and not isReraise then
-                self:sendData(self:generateErrorPayload(
-                    errorId, traceId, spanId, name, payloadArgs,
-                    self._errorMessages[traceId], self._eventStacktraces[traceId]))
-                self:debug("Error payload sent for event: ", name)
-            end
+            self:recordEvent({
+                traceId = traceId, spanId = spanId, name = name, func = func,
+                args = callArgs, startTime = startTime, endTime = endTime,
+                results = results, caughtError = caughtError, caughtStack = caughtStack,
+                isReraise = isReraise, context = context, replayOf = replayOf,
+            })
         end)
 
         -- Restore context even if telemetry failed, and before any rethrow.
@@ -1043,6 +1068,85 @@ local _M = (function()
         -- results[1] is xpcall's success flag; everything after it is the
         -- handler's full return list, embedded nils included.
         return unpack(results, 2, results.n)
+    end
+
+    -- Sends one completed call's event, and its error when it failed. e holds
+    -- the call: traceId, spanId, name, func (nil when the function ran
+    -- elsewhere, so there are no parameter names to read), args (packed),
+    -- startTime, endTime, results (packed, xpcall's flag first), caughtError,
+    -- caughtStack, isReraise, context, replayOf and paramNames (the
+    -- parameters, when func ran elsewhere and they were read there).
+    function anvil:recordEvent(e)
+        local traceId, spanId, name, func = e.traceId, e.spanId, e.name, e.func
+        local callArgs, results, caughtError, caughtStack, isReraise =
+            e.args, e.results, e.caughtError, e.caughtStack, e.isReraise
+        local startTime, endTime, context, replayOf = e.startTime, e.endTime, e.context, e.replayOf
+        local success, result = results[1], results[2]
+        local isSensitive = SensitiveHandlers[name]
+
+        if not success and not isReraise then
+            if caughtStack then
+                self:traceback(traceId, caughtError, caughtStack)
+            else
+                -- Stack capture failed (SDK-internal); still report the
+                -- error, just without frames.
+                self._errorMessages[traceId] = errorText(caughtError)
+                self._eventStacktraces[traceId] = failedTrace()
+            end
+        end
+
+        -- Named args are derived HERE (telemetry-only): introspecting the
+        -- handler's parameters can throw, and that must never delay or
+        -- corrupt the driver call. A plain array (no pack .n key) keeps the
+        -- wire args byte-identical to the prior { ... } form. Redaction
+        -- applies to telemetry only — the real args already reached func.
+        local plainArgs = {}
+        for i = 1, callArgs.n do plainArgs[i] = callArgs[i] end
+        local payloadArgs, paramNames
+        if isSensitive then payloadArgs = "[REDACTED]"
+        elseif func then payloadArgs, paramNames = buildNamedArgs(func, plainArgs)
+        else payloadArgs, paramNames = nameArgs(e.paramNames, plainArgs) end
+
+        -- Pre-generate errorId if there's an error (for bidirectional linking)
+        local errorId = nil
+        if not success and not isReraise then
+            errorId = C4:UUID("RANDOM")
+        end
+
+        -- Explicit branch, not `isSensitive and nil or result`: with a nil
+        -- middle operand that idiom always yields the result, which shipped
+        -- the sensitive handler's return value onto the wire.
+        local payloadResult = result
+        if isSensitive then payloadResult = nil end
+
+        -- The handler's complete return list for the wire, as a dense array
+        -- of one-field boxes ({ value = v }; nil boxes to {}) — a Lua table
+        -- cannot hold nil and a sparse array does not JSON-encode
+        -- predictably, so boxing is what keeps arity and embedded nils
+        -- intact through any encoder. `result` (first value) stays alongside
+        -- for ingest back-compat.
+        local payloadResults = nil
+        if success and not isSensitive then
+            payloadResults = {}
+            for i = 2, results.n do
+                payloadResults[i - 1] = { value = results[i] }
+            end
+        end
+
+        local envelope = self:generateEventPayload(traceId, spanId, name, payloadArgs,
+            startTime, endTime, endTime - startTime, success, payloadResult, payloadResults, nil, errorId, true, replayOf)
+        envelope.payload.context = context
+        if paramNames then
+            envelope.payload.tags.replayArgNames = table.concat(paramNames, ",")
+        end
+        self:sendData(envelope)
+
+        if not success and not isReraise then
+            self:sendData(self:generateErrorPayload(
+                errorId, traceId, spanId, name, payloadArgs,
+                self._errorMessages[traceId], self._eventStacktraces[traceId]))
+            self:debug("Error payload sent for event: ", name)
+        end
     end
 
     function anvil:generateLogMessagePayload(logLevelName, strMessage, args, argsTruncated)
@@ -1072,7 +1176,7 @@ local _M = (function()
         return self:generatePayload("log", logMessage)
     end
 
-    function anvil:generateEventPayload(traceId, spanId, name, args, startedAt, finishedAt, duration, success, result, results, stacktrace, errorId, implemented)
+    function anvil:generateEventPayload(traceId, spanId, name, args, startedAt, finishedAt, duration, success, result, results, stacktrace, errorId, implemented, replayOf)
         local payload = {}
         -- Event identity is (traceId, spanId). traceId is the
         -- 1:1 correlation key logs/errors reference; spanId is the root
@@ -1106,7 +1210,18 @@ local _M = (function()
             payload["errorMessage"] = self._errorMessages[traceId]
         end
 
-        return self:generatePayload("event", payload)
+        local envelope = self:generatePayload("event", payload)
+        if replayOf then payload.tags.replayOf = replayOf end
+        -- A filename can have several running instances on the same controller.
+        -- Preserve Director's instance ID so any captured call can be replayed
+        -- on the instance that made it. C4 calls don't belong in OnDriverInit.
+        if name ~= "OnDriverInit" then
+            local ok, deviceId = pcall(function() return C4:GetDeviceID() end)
+            if ok and tonumber(deviceId) and tonumber(deviceId) > 0 then
+                payload.tags.driverDeviceId = tostring(deviceId)
+            end
+        end
+        return envelope
     end
 
     -- The driver's own filename, which is how telemetry is attributed to a
@@ -1547,10 +1662,271 @@ local _M = (function()
         self:retryVerification("agent readiness announcement")
     end
 
+    function anvil:sendDriverState(deviceId, nonce)
+        -- The Properties table belongs to this driver. DriverWorks supplies
+        -- the variables for the matching device ID through GetDeviceVariables.
+        local variables = C4:GetDeviceVariables(deviceId)
+        if type(variables) ~= "table" then variables = {} end
+        local safeVariables = Redact.value(variables)
+        for id, variable in pairs(variables) do
+            if type(variable) == "table" and Redact.isSecretName(variable.name or variable.NAME) then
+                safeVariables[id] = Redact.REDACTED
+            end
+        end
+        local body = C4:JsonEncode({
+            properties = Redact.value(type(Properties) == "table" and Properties or {}),
+            variables = safeVariables,
+        })
+        C4:SendToDevice(self.AGENT_DEVICE_ID, "ANVIL_DRIVER_STATE", {
+            nonce = nonce, body = body,
+        }, false, false)
+    end
+
+    function anvil:handleInvocation(params)
+        if self._verifyState ~= "verified" or self._agentKind ~= "anvil"
+            or not AgentVerify.enabled() then return end
+        local now = os.time()
+        local seen = self._invocationNonces or {}
+        self._invocationNonces = seen
+        local active = 0
+        for nonce, expires in pairs(seen) do
+            if expires < now then seen[nonce] = nil
+            else active = active + 1 end
+        end
+        if type(params) ~= "table" or seen[params.nonce] or active >= 256 then return end
+        local mac, deviceId = C4:GetUniqueMAC(), C4:GetDeviceID()
+        if not mac or not deviceId or not AgentVerify.verifyInvocation(params, mac,
+            self.AGENT_DEVICE_ID, deviceId, now) then return end
+
+        local ok, call = pcall(function() return C4:JsonDecode(params.body) end)
+        if not ok or type(call) ~= "table" then return end
+        if call.replayOf ~= nil and not AgentVerify.matchesProject(self._token, call.projectFingerprint) then
+            return
+        end
+        seen[params.nonce] = tonumber(params.timestamp) + 15
+        local invocation = { traceId = params.nonce, replayOf = call.replayOf }
+        local handlers = self.EventHandlers
+        if call.kind == "state" then
+            self:runSdkWork("driver-state", function() self:sendDriverState(deviceId, params.nonce) end)
+        elseif call.kind == "call" then
+            local func, callable = self:driverFunction(call.name)
+            if callable then
+                local args = type(call.args) == "table" and call.args or {}
+                if self._forwardInvocation then
+                    self:forwardInvocation(invocation, call.name, pack(unpack(args, 1, #args)))
+                else
+                    self:instrumentWithTrace(invocation, call.name, func, unpack(args, 1, #args))
+                end
+            end
+        elseif call.kind == "property" and Properties and Properties[call.name] ~= nil then
+            local from = Properties[call.name]
+            self:runSdkWork("property-change", function()
+                invocation.context = self:propertyChangeContext(call.name, tostring(call.value), from)
+            end)
+            C4:UpdateProperty(call.name, call.value)
+            self:refreshDebugCache(call.name)
+            if self._forwardInvocation then
+                self:forwardInvocation(invocation, "OnPropertyChanged", pack(call.name))
+            else
+                self:instrumentWithTrace(invocation, "OnPropertyChanged", handlers.OnPropertyChanged, call.name)
+            end
+        elseif call.kind == "connection" then
+            local binding, ports = tonumber(call.binding), call.ports
+            if binding and binding >= 1 and binding % 1 == 0 and type(call.address) == "string"
+                and call.address:find("%S") and (ports == nil or type(ports) == "table") then
+                self:instrumentWithTrace(invocation, "SetBindingAddress", function(id, address)
+                    local previous = self:bindingAddress(id)
+                    self:repointConnection(id, address, ports or {})
+                    self:runSdkWork("connection-keep", function()
+                        self:keepConnection(id, address, ports or {}, previous)
+                    end)
+                end, binding, call.address)
+            end
+        end
+    end
+
+    -- Hands a verified invocation to the driver running elsewhere: under
+    -- `driverforge run` the function lives on the developer's machine, so its
+    -- event can only be recorded once that machine answers. The forwarder
+    -- (opts.forwardInvocation, set by run's stand-in driver) gets the call as
+    -- { traceId, name, args (packed), log, complete }:
+    --   log(level, ...)    a log line from the call, kept under its trace
+    --   complete(outcome)  records the event, once. outcome is
+    --                      { implemented = false } for a function the driver
+    --                      doesn't define, { ok = true, results = packed },
+    --                      or { ok = false, error = message, stacktrace = trace },
+    --                      with paramNames, the function's parameters, when
+    --                      they could be read
+    function anvil:forwardInvocation(invocation, name, args)
+        local traceId, spanId = invocation.traceId, randomHex(8)
+        local startTime, done = C4:GetTime(), false
+        local call = { traceId = traceId, name = name, args = args }
+
+        function call.log(level, ...)
+            local packed = pack(...)
+            local parentTraceId, parentSpanId, parentEventName =
+                self._currentTraceId, self._currentSpanId, self._currentEventName
+            self._currentTraceId, self._currentSpanId, self._currentEventName = traceId, spanId, name
+            self:runSdkWork("forwarded-log", function() self:forwardLogArgs(level, packed) end)
+            self._currentTraceId, self._currentSpanId, self._currentEventName =
+                parentTraceId, parentSpanId, parentEventName
+        end
+
+        function call.complete(outcome)
+            if done then return end
+            done = true
+            self:runSdkWork("forwarded:" .. name, function()
+                outcome = type(outcome) == "table" and outcome or {}
+                local event = {
+                    traceId = traceId, spanId = spanId, name = name, args = args,
+                    startTime = startTime, endTime = C4:GetTime(),
+                    context = invocation.context, replayOf = invocation.replayOf,
+                }
+                if outcome.implemented == false then
+                    local payloadArgs = { unpack(args, 1, args.n) }
+                    if SensitiveHandlers[name] then payloadArgs = "[REDACTED]" end
+                    local envelope = self:generateEventPayload(traceId, spanId, name, payloadArgs,
+                        startTime, startTime, 0, true, nil, nil, nil, nil, false, invocation.replayOf)
+                    envelope.payload.context = invocation.context
+                    self:sendData(envelope)
+                    return
+                end
+                if type(outcome.paramNames) == "table" then
+                    local names = {}
+                    for i, n in ipairs(outcome.paramNames) do
+                        if type(n) ~= "string" then break end
+                        names[i] = n
+                    end
+                    event.paramNames = names
+                end
+                if outcome.ok then
+                    local results = type(outcome.results) == "table" and outcome.results or {}
+                    event.results = pack(true, unpack(results, 1, results.n or #results))
+                else
+                    event.results = pack(false, outcome.error)
+                    event.caughtError = outcome.error
+                    event.caughtStack = type(outcome.stacktrace) == "table" and outcome.stacktrace or nil
+                end
+                self:recordEvent(event)
+            end)
+            self._eventLastLogs[traceId] = nil
+            self._eventStacktraces[traceId] = nil
+            self._errorMessages[traceId] = nil
+        end
+
+        self:runSdkWork("forward:" .. name, function() self._forwardInvocation(call) end)
+    end
+
+    -- A connection address Driverforge set, kept so a controller restart
+    -- doesn't quietly undo it. Director holds an address SetBindingAddress
+    -- sets until the controller restarts, then brings back the one saved in
+    -- the project. Each entry, keyed by binding id, is { address, saved,
+    -- ports }: saved is the project's address from before Driverforge first
+    -- changed the connection, so a change made in Composer since is noticed.
+    local CONNECTIONS_KEY = "driverforge.connections"
+
+    -- A binding's current address, "" when it has none, or nil when it
+    -- can't be read.
+    function anvil:bindingAddress(binding)
+        local ok, address = pcall(C4.GetBindingAddress, C4, binding)
+        if not ok then return nil end
+        return address == nil and "" or tostring(address)
+    end
+
+    function anvil:keptConnections()
+        local ok, kept = pcall(C4.PersistGetValue, C4, CONNECTIONS_KEY)
+        return ok and type(kept) == "table" and kept or {}
+    end
+
+    -- Records an address set through the agent. Setting a connection back
+    -- to the project's own address forgets it.
+    function anvil:keepConnection(binding, address, ports, previous)
+        local kept, key = self:keptConnections(), tostring(binding)
+        local saved = type(kept[key]) == "table" and kept[key].saved or previous
+        if saved == nil then return end
+        if address == saved then
+            kept[key] = nil
+        else
+            kept[key] = { address = address, saved = saved, ports = ports }
+        end
+        C4:PersistSetValue(CONNECTIONS_KEY, kept)
+    end
+
+    -- After a restart, points each kept connection back at the address set
+    -- through the agent, recorded as a SetBindingAddress event marked
+    -- restored. Only with an Anvil Agent on the controller: with no agent, or
+    -- a production one, nothing is read or changed. A connection whose
+    -- project address changed since (in Composer) keeps that address, and
+    -- the kept one is forgotten.
+    function anvil:restoreConnections(agentKind)
+        if agentKind ~= "anvil" then return end
+        local kept, forgot = self:keptConnections(), false
+        for key, entry in pairs(kept) do
+            local binding = tonumber(key)
+            local current = binding and self:bindingAddress(binding)
+            if not binding or type(entry) ~= "table" or type(entry.address) ~= "string"
+                or (current ~= nil and current ~= entry.saved and current ~= entry.address) then
+                kept[key], forgot = nil, true
+            elseif current ~= nil and current ~= entry.address then
+                local invocation = { context = {
+                    connection = { from = current, to = entry.address, restored = true },
+                } }
+                self:instrumentWithTrace(invocation, "SetBindingAddress", function(id, address)
+                    self:repointConnection(id, address, type(entry.ports) == "table" and entry.ports or {})
+                end, binding, entry.address)
+            end
+        end
+        if forgot then C4:PersistSetValue(CONNECTIONS_KEY, kept) end
+    end
+
+    -- NetConnect's IP types. Another class, such as SSL, connects with the
+    -- options its connection XML declares.
+    local NET_CONNECT_TYPES = { TCP = "TCP", UDP = "UDP", MULTICAST = "MULTICAST" }
+
+    -- Points a network connection at a new address, as the Connections tab
+    -- does: every port disconnects from the old address, and those Director
+    -- opens by itself reconnect to the new one. The driver reopens the rest
+    -- as it normally would. A controller older than OS 2.8.0 has no
+    -- SetBindingAddress, so the call raises and is recorded as an error.
+    function anvil:repointConnection(binding, address, ports)
+        C4:SetBindingAddress(binding, address)
+        for _, port in ipairs(ports) do
+            local number = type(port) == "table" and tonumber(port.number)
+            if number then
+                C4:NetDisconnect(binding, number)
+                if port.connect == true then
+                    local ipType = NET_CONNECT_TYPES[port.type]
+                    if ipType then C4:NetConnect(binding, number, ipType)
+                    else C4:NetConnect(binding, number) end
+                end
+            end
+        end
+    end
+
+    -- The function a call names: the driver's own handler for a Control4
+    -- callback (never the SDK's wrapper, so OnDriverLateInit reruns only the
+    -- driver's late init), otherwise a global function the driver defines.
+    -- callable is false for a name that isn't an identifier or is one of
+    -- Lua's own functions. A callable name with no function is recorded as
+    -- not implemented, so the caller sees why nothing ran.
+    function anvil:driverFunction(name)
+        if type(name) ~= "string" or not name:match("^[%a_][%w_]*$") or LUA_BUILTINS[name] then
+            return nil, false
+        end
+        if HANDLER_NAME_SET[name] then return self.EventHandlers[name], true end
+        local func = rawget(_G, name)
+        if type(func) == "function" then return func, true end
+        return nil, true
+    end
+
     -- SDK-protocol traffic arriving via the harness's ExecuteCommand
     -- global. Returns true when the command was addressed to the SDK and
     -- must not reach the driver's own handler.
     function anvil:handleProtocolCommand(command, params)
+        if command == "ANVIL_DRIVER_INVOKE" then
+            self:handleInvocation(params)
+            return true
+        end
         if command == AgentVerify.PROOF_COMMAND then
             self:handleVerifyProof(params or {})
             return true
@@ -2126,7 +2502,9 @@ local _M = (function()
     -- appear beneath a driver callback. Never infer ownership from filenames.
     for name, fn in pairs(anvil) do
         if type(fn) == "function" then
-            Diagnostics.registerFunction(fn, { functionName = name, role = "sdk" })
+            -- Both entry points share the same diagnostic boundary.
+            local frameName = name == "instrumentWithTrace" and "instrument" or name
+            Diagnostics.registerFunction(fn, { functionName = frameName, role = "sdk" })
         end
     end
     return anvil

@@ -19,7 +19,7 @@ describe('agent precedence and surfaces', function()
     local function controller(env)
         env.installed = env.installed or {}
         env.timers, env.sends = {}, {}
-        _G.C4 = control4.load({
+        local calls = {
             GetUniqueMAC = function() return 'AA:BB:CC' end,
             GetTime = function() return 1000 end,
             GetDeviceID = function() return 77 end,
@@ -43,7 +43,10 @@ describe('agent precedence and surfaces', function()
                 table.insert(env.timers, t)
                 return t
             end,
-        })
+        }
+        -- C4 is read-only once loaded: a test's own calls go in env.c4.
+        for name, fn in pairs(env.c4 or {}) do calls[name] = fn end
+        _G.C4 = control4.load(calls)
         _G.Properties = {}
         return env
     end
@@ -86,6 +89,405 @@ describe('agent precedence and surfaces', function()
         clearModules()
         _G.C4, _G.Properties = nil, nil
         AgentVerify.ROOT_PUBLIC_KEYS = {}
+    end)
+
+    it('dispatches verified invocations once through the instrumented handlers', function()
+        local anvil = load({ c4 = {
+            JsonDecode = function(_, value) return require('cjson').decode(value) end,
+            UpdateProperty = function(_, name, value) Properties[name] = value end,
+        } })
+        anvil._verifyState, anvil._agentKind, anvil.AGENT_DEVICE_ID = 'verified', 'anvil', 42
+        local enabled = stub(AgentVerify, 'enabled').returns(true)
+        local verify = stub(AgentVerify, 'verifyInvocation').returns(false)
+        local calls = {}
+        local contexts = {}
+        function anvil:instrumentWithTrace(invocation, name, _, ...)
+            calls[#calls + 1] = { invocation.traceId, name, ... }
+            contexts[#contexts + 1] = invocation.context or false
+        end
+        Properties.Label = 'initial'
+
+        local params = {
+            nonce = string.rep('a1', 16), timestamp = tostring(os.time()),
+            body = '{"kind":"call","name":"ExecuteCommand","args":["START",{}]}',
+        }
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        verify.returns(true)
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        params = { nonce = string.rep('a2', 16), timestamp = params.timestamp,
+            body = '{"kind":"call","name":"ReceivedFromProxy","args":[5001,"ON",{}]}' }
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        params = { nonce = string.rep('a3', 16), timestamp = params.timestamp,
+            body = '{"kind":"property","name":"Label","value":""}' }
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        verify:revert()
+        enabled:revert()
+
+        assert.are.same({
+            { string.rep('a1', 16), 'ExecuteCommand', 'START', {} },
+            { string.rep('a2', 16), 'ReceivedFromProxy', 5001, 'ON', {} },
+            { string.rep('a3', 16), 'OnPropertyChanged', 'Label' },
+        }, calls)
+        assert.are.equal('', Properties.Label)
+        -- The value before the change is read directly, not from the snapshot.
+        assert.are.same({ false, false, { property = { name = 'Label', from = 'initial', to = '' } } }, contexts)
+    end)
+
+    it('points a network connection at a new address and reconnects its auto-connect ports', function()
+        local c4calls = {}
+        local function record(name)
+            return function(_, ...) c4calls[#c4calls + 1] = { name, ... } end
+        end
+        local anvil = load({ c4 = {
+            JsonDecode = function(_, value) return require('cjson').decode(value) end,
+            SetBindingAddress = record('SetBindingAddress'),
+            NetDisconnect = record('NetDisconnect'),
+            NetConnect = record('NetConnect'),
+        } })
+        anvil._verifyState, anvil._agentKind, anvil.AGENT_DEVICE_ID = 'verified', 'anvil', 42
+        local enabled = stub(AgentVerify, 'enabled').returns(true)
+        local verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+        local traced = {}
+        function anvil:instrumentWithTrace(invocation, name, func, ...)
+            traced[#traced + 1] = { invocation.traceId, name, ... }
+            func(...)
+        end
+
+        local n = 0
+        local function invoke(body)
+            n = n + 1
+            anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', {
+                nonce = string.format('%032x', n), timestamp = tostring(os.time()), body = body })
+        end
+        invoke('{"kind":"connection","binding":6001,"address":"192.168.1.20","ports":['
+            .. '{"number":23,"type":"TCP","connect":true},{"number":443,"type":"SSL","connect":true},'
+            .. '{"number":9131,"type":"UDP","connect":false}]}')
+        invoke('{"kind":"connection","binding":6002,"address":"192.168.1.20"}')
+        invoke('{"kind":"connection","binding":"x","address":"192.168.1.20"}')
+        invoke('{"kind":"connection","binding":6003,"address":""}')
+        verify:revert()
+        enabled:revert()
+
+        assert.are.same({
+            { string.format('%032x', 1), 'SetBindingAddress', 6001, '192.168.1.20' },
+            { string.format('%032x', 2), 'SetBindingAddress', 6002, '192.168.1.20' },
+        }, traced)
+        assert.are.same({
+            { 'SetBindingAddress', 6001, '192.168.1.20' },
+            { 'NetDisconnect', 6001, 23 }, { 'NetConnect', 6001, 23, 'TCP' },
+            { 'NetDisconnect', 6001, 443 }, { 'NetConnect', 6001, 443 },
+            { 'NetDisconnect', 6001, 9131 },
+            { 'SetBindingAddress', 6002, '192.168.1.20' },
+        }, c4calls)
+    end)
+
+    describe('connection addresses set through the agent', function()
+        -- A controller whose connections have addresses and whose
+        -- persistence is a table, recording the connection calls in order.
+        local function connectionController(addresses, store, calls)
+            local function record(name)
+                return function(_, ...) calls[#calls + 1] = { name, ... } end
+            end
+            return {
+                JsonDecode = function(_, value) return require('cjson').decode(value) end,
+                GetBindingAddress = function(_, id) return addresses[id] end,
+                SetBindingAddress = function(_, id, address)
+                    addresses[id] = address
+                    calls[#calls + 1] = { 'SetBindingAddress', id, address }
+                end,
+                NetDisconnect = record('NetDisconnect'),
+                NetConnect = record('NetConnect'),
+                PersistGetValue = function(_, name)
+                    calls[#calls + 1] = { 'PersistGetValue', name }
+                    return store[name]
+                end,
+                PersistSetValue = function(_, name, value) store[name] = value end,
+            }
+        end
+
+        local KEPT = { ['6001'] = {
+            address = '192.168.1.20', saved = '192.168.1.250',
+            ports = { { number = 23, type = 'TCP', connect = true } },
+        } }
+
+        local function copy(t)
+            if type(t) ~= 'table' then return t end
+            local out = {}
+            for k, v in pairs(t) do out[k] = copy(v) end
+            return out
+        end
+
+        it('keeps the address with the project address it replaced, until set back to it', function()
+            local addresses, store, calls = { [6001] = '192.168.1.250' }, {}, {}
+            local anvil = load({ c4 = connectionController(addresses, store, calls) })
+            anvil._verifyState, anvil._agentKind, anvil.AGENT_DEVICE_ID = 'verified', 'anvil', 42
+            local enabled = stub(AgentVerify, 'enabled').returns(true)
+            local verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+            function anvil:instrumentWithTrace(_, _, func, ...) func(...) end
+            local n = 0
+            local function invoke(address)
+                n = n + 1
+                anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', {
+                    nonce = string.format('%032x', n), timestamp = tostring(os.time()),
+                    body = '{"kind":"connection","binding":6001,"address":"' .. address
+                        .. '","ports":[{"number":23,"type":"TCP","connect":true}]}' })
+            end
+
+            invoke('192.168.1.20')
+            assert.are.same(KEPT, store['driverforge.connections'])
+            -- A second change still remembers the project's own address.
+            invoke('192.168.1.30')
+            assert.are.same('192.168.1.250', store['driverforge.connections']['6001'].saved)
+            assert.are.same('192.168.1.30', store['driverforge.connections']['6001'].address)
+            -- Back to the project's address: nothing left to restore.
+            invoke('192.168.1.250')
+            assert.are.same({}, store['driverforge.connections'])
+            verify:revert()
+            enabled:revert()
+        end)
+
+        it('restores a kept address after the driver\'s own late init, with the Anvil Agent installed', function()
+            local addresses = { [6001] = '192.168.1.250' }
+            local store, calls = { ['driverforge.connections'] = copy(KEPT) }, {}
+            local env = { installed = { ['anvil-agent.c4z'] = 42 }, c4 = connectionController(addresses, store, calls) }
+            local anvil = load(env, nil, {
+                OnDriverLateInit = function() calls[#calls + 1] = { 'driver late init' } end,
+            })
+            local contexts = {}
+            local instrumentWithTrace = anvil.instrumentWithTrace
+            function anvil:instrumentWithTrace(invocation, name, ...)
+                if name == 'SetBindingAddress' then contexts[#contexts + 1] = invocation.context end
+                return instrumentWithTrace(self, invocation, name, ...)
+            end
+            OnDriverLateInit()
+
+            assert.are.same({
+                { 'driver late init' },
+                { 'PersistGetValue', 'driverforge.connections' },
+                { 'SetBindingAddress', 6001, '192.168.1.20' },
+                { 'NetDisconnect', 6001, 23 }, { 'NetConnect', 6001, 23, 'TCP' },
+            }, calls)
+            assert.are.same({ { connection = { from = '192.168.1.250', to = '192.168.1.20', restored = true } } }, contexts)
+            assert.are.same(KEPT, store['driverforge.connections'])
+        end)
+
+        it('forgets a kept address once the project address has changed in Composer', function()
+            local addresses = { [6001] = '192.168.1.99' }
+            local store, calls = { ['driverforge.connections'] = copy(KEPT) }, {}
+            load({ installed = { ['anvil-agent.c4z'] = 42 }, c4 = connectionController(addresses, store, calls) })
+            OnDriverLateInit()
+
+            assert.are.same({ { 'PersistGetValue', 'driverforge.connections' } }, calls)
+            assert.are.same({}, store['driverforge.connections'])
+            assert.are.equal('192.168.1.99', addresses[6001])
+        end)
+
+        it('reads and changes nothing without the Anvil Agent', function()
+            for _, installed in ipairs({ {}, { ['driverforge-agent.c4z'] = 2 } }) do
+                local addresses = { [6001] = '192.168.1.250' }
+                local store, calls = { ['driverforge.connections'] = copy(KEPT) }, {}
+                load({ installed = installed, c4 = connectionController(addresses, store, calls) })
+                OnDriverLateInit()
+
+                assert.are.same({}, calls)
+                assert.are.same(KEPT, store['driverforge.connections'])
+                assert.are.equal('192.168.1.250', addresses[6001])
+            end
+        end)
+    end)
+
+    it('calls a driver function by name, never a Lua built-in or the SDK wrapper', function()
+        local lateInit = function() end
+        local anvil = load({ c4 = {
+            JsonDecode = function(_, value) return require('cjson').decode(value) end,
+        } }, nil, { OnDriverLateInit = lateInit })
+        anvil._verifyState, anvil._agentKind, anvil.AGENT_DEVICE_ID = 'verified', 'anvil', 42
+        local enabled = stub(AgentVerify, 'enabled').returns(true)
+        local verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+        local calls = {}
+        function anvil:instrumentWithTrace(_, name, func, ...)
+            calls[#calls + 1] = { name = name, func = func, args = { ... } }
+        end
+        _G.RefreshStations = function() end
+
+        local n = 0
+        local function invoke(body)
+            n = n + 1
+            anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', {
+                nonce = string.format('%032x', n), timestamp = tostring(os.time()), body = body })
+        end
+        invoke('{"kind":"call","name":"RefreshStations","args":["all",{"force":true}]}')
+        invoke('{"kind":"call","name":"OnDriverLateInit"}')
+        invoke('{"kind":"call","name":"UIRequest","args":["GET_QUEUE",{}]}')
+        invoke('{"kind":"call","name":"NotDefinedAnywhere"}')
+        invoke('{"kind":"call","name":"loadstring","args":["os.exit()"]}')
+        invoke('{"kind":"call","name":"os.exit"}')
+        verify:revert()
+        enabled:revert()
+        _G.RefreshStations = nil
+
+        assert.are.equal(4, #calls)
+        assert.are.same({ 'RefreshStations', 'all', true },
+            { calls[1].name, calls[1].args[1], calls[1].args[2].force })
+        assert.is_function(calls[1].func)
+        -- The driver's own late init, not the SDK's wrapper that reruns discovery.
+        assert.are.equal(lateInit, calls[2].func)
+        assert.are_not.equal(_G.OnDriverLateInit, calls[2].func)
+        -- Unimplemented callbacks and unknown names run nothing but are recorded.
+        assert.are.same({ 'UIRequest', 'NotDefinedAnywhere' }, { calls[3].name, calls[4].name })
+        assert.is_nil(calls[3].func)
+        assert.is_nil(calls[4].func)
+    end)
+
+    it('rejects a replay targeting another project before calling a handler', function()
+        local anvil = load({ c4 = {
+            JsonDecode = function(_, body) return require('cjson').decode(body) end,
+        } })
+        anvil._verifyState, anvil._agentKind, anvil.AGENT_DEVICE_ID = 'verified', 'anvil', 42
+        local enabled = stub(AgentVerify, 'enabled').returns(true)
+        local verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+        local matches = stub(AgentVerify, 'matchesProject').returns(false)
+        local seen
+        function anvil:instrumentWithTrace(invocation)
+            seen = invocation
+        end
+        local replayOf = string.rep('a', 32)
+        local params = { nonce = string.rep('b', 32), timestamp = tostring(os.time()),
+            body = '{"kind":"call","name":"ExecuteCommand","args":["START"],"replayOf":"' .. replayOf
+                .. '","projectFingerprint":"' .. string.rep("c", 64) .. '"}' }
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        assert.is_nil(seen)
+        matches.returns(true)
+        anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', params)
+        matches:revert()
+        verify:revert()
+        enabled:revert()
+        assert.are.same({ traceId = params.nonce, replayOf = replayOf }, seen)
+    end)
+
+    describe('under driverforge run', function()
+        local env, anvil, forwarded, enabled, verify
+
+        before_each(function()
+            env = { installed = { ['anvil-agent.c4z'] = 42 }, c4 = {
+                JsonDecode = function(_, value) return require('cjson').decode(value) end,
+                UpdateProperty = function(_, name, value) Properties[name] = value end,
+            } }
+            forwarded = {}
+            anvil = load(env, { forwardInvocation = function(call) forwarded[#forwarded + 1] = call end,
+                forwardedHandlers = { 'ReceivedFromProxy' } },
+                { ReceivedFromProxy = function() error('the stub forwarder must not run') end })
+            OnDriverLateInit()
+            anvil._verifyState, anvil._agentKind = 'verified', 'anvil'
+            enabled = stub(AgentVerify, 'enabled').returns(true)
+            verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+            env.sends = {}
+        end)
+        after_each(function()
+            verify:revert()
+            enabled:revert()
+        end)
+
+        local n = 0
+        local function invoke(body)
+            n = n + 1
+            local nonce = string.format('%032x', n)
+            anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', {
+                nonce = nonce, timestamp = tostring(os.time()), body = body })
+            return nonce
+        end
+
+        it('forwards a call and records its event only when the result comes back', function()
+            local trace = invoke('{"kind":"call","name":"Ping","args":["a",2]}')
+            assert.are.equal(1, #forwarded)
+            local call = forwarded[1]
+            assert.are.same({ trace, 'Ping', { n = 2, 'a', 2 } }, { call.traceId, call.name, call.args })
+            assert.are.equal(0, #envelopes(env, 'event'))
+
+            call.log('info', 'pinging')
+            call.complete({ ok = true, results = { n = 2, 'pong', nil }, paramNames = { 'message', 'count' } })
+            call.complete({ ok = true, results = { n = 1, 'again' } })
+
+            local events = envelopes(env, 'event')
+            assert.are.equal(1, #events)
+            local event = events[1].payload
+            assert.are.same({ trace, 'Ping', 'ok', true, 'pong', { { value = 'pong' }, {} }, { message = 'a', count = 2 } },
+                { event.traceId, event.name, event.status, event.implemented, event.result, event.results, event.args })
+            assert.are.equal('message,count', event.tags.replayArgNames)
+            assert.are.equal('pinging', event.lastLog)
+            local log = envelopes(env, 'log')[1].payload
+            assert.are.same({ trace, event.spanId, 'Ping' }, { log.traceId, log.spanId, log.eventName })
+        end)
+
+        it('records a function the developer machine lacks as not implemented', function()
+            invoke('{"kind":"call","name":"NoSuchFunction"}')
+            forwarded[1].complete({ implemented = false })
+            local event = envelopes(env, 'event')[1].payload
+            assert.are.same({ 'NoSuchFunction', false, 0 }, { event.name, event.implemented, event.duration })
+        end)
+
+        it('records a failure with its error, linked both ways', function()
+            local trace = invoke('{"kind":"call","name":"Ping"}')
+            local stack = { schemaVersion = 1, captureKind = 'exception', status = 'ok', frames = {} }
+            forwarded[1].complete({ ok = false, error = 'driver.lua:3: boom', stacktrace = stack })
+            local event = envelopes(env, 'event')[1].payload
+            local err = envelopes(env, 'error')[1].payload
+            assert.are.same({ 'error', 'driver.lua:3: boom' }, { event.status, event.errorMessage })
+            assert.are.equal(event.errorId, err.id)
+            assert.are.equal(trace, err.traceId)
+        end)
+
+        it('changes the property here and forwards only the handler', function()
+            Properties.Label = 'before'
+            invoke('{"kind":"property","name":"Label","value":"after"}')
+            assert.are.equal('after', Properties.Label)
+            assert.are.same({ 'OnPropertyChanged', { n = 1, 'Label' } }, { forwarded[1].name, forwarded[1].args })
+            forwarded[1].complete({ ok = true, results = { n = 0 } })
+            local event = envelopes(env, 'event')[1].payload
+            assert.are.same({ name = 'Label', from = 'before', to = 'after' }, event.context.property)
+        end)
+
+        it('records a forwarded callback when the developer machine answers', function()
+            assert.is_nil(ReceivedFromProxy(5001, 'ON', {}))
+            assert.are.equal(1, #forwarded)
+            local call = forwarded[1]
+            assert.are.same({ 'ReceivedFromProxy', { n = 3, 5001, 'ON', {} } }, { call.name, call.args })
+            assert.are.equal(32, #call.traceId)
+            assert.are.equal(0, #envelopes(env, 'event'))
+            call.complete({ ok = true, results = { n = 1, 'handled' },
+                paramNames = { 'idBinding', 'strCommand', 'tParams' } })
+            local event = envelopes(env, 'event')[1].payload
+            assert.are.same({ call.traceId, 'handled', { idBinding = 5001, strCommand = 'ON', tParams = {} } },
+                { event.traceId, event.result, event.args })
+        end)
+
+        it('never forwards a Lua built-in', function()
+            invoke('{"kind":"call","name":"print","args":["x"]}')
+            assert.are.equal(0, #forwarded)
+        end)
+    end)
+
+    it('returns the selected driver state and redacts secret values', function()
+        local env = { c4 = {
+            GetDeviceVariables = function(_, deviceId)
+                assert.are.equal(77, deviceId)
+                return { [10] = { name = 'Power', value = true }, [11] = { name = 'API Key', value = 'test-key' } }
+            end,
+        } }
+        local anvil = load(env)
+        anvil.AGENT_DEVICE_ID = 42
+        Properties.Label = 'Bench'
+        Properties.Password = 'test-password'
+        anvil:sendDriverState(77, 'abc')
+        assert.are.same({
+            id = 42,
+            cmd = 'ANVIL_DRIVER_STATE',
+            params = { nonce = 'abc', body = {
+                properties = { Label = 'Bench', Password = '[redacted]' },
+                variables = { [10] = { name = 'Power', value = true }, [11] = '[redacted]' },
+            } },
+        }, env.sends[#env.sends])
     end)
 
     describe('at late-init', function()

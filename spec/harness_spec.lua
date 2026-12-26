@@ -509,6 +509,71 @@ describe('harness', function()
             end
         end)
 
+        describe('property change context', function()
+            local function changedProperty(properties, handlers, fleet)
+                local c4, installAgent = lateAgentC4({})
+                installAgent()
+                local _, anvil = loadHarness(c4, properties, handlers)
+                Driverforge:Init('drv_x', fleet and { fleet = fleet } or nil)
+                _G.OnDriverLateInit()
+                local sent = {}
+                anvil.sendData = function(_, envelope) sent[#sent + 1] = envelope end
+                return sent
+            end
+
+            it('records the value a property changed from and to', function()
+                local seen
+                local sent = changedProperty({ ['Log Level'] = 'Info' },
+                    { OnPropertyChanged = function(name) seen = name end })
+
+                Properties['Log Level'] = 'Debug'
+                OnPropertyChanged('Log Level')
+                Properties['Log Level'] = 'Trace'
+                OnPropertyChanged('Log Level')
+
+                assert.are.equal('Log Level', seen)
+                assert.are.same({ property = { name = 'Log Level', from = 'Info', to = 'Debug' } },
+                    sent[1].payload.context)
+                assert.are.same({ property = { name = 'Log Level', from = 'Debug', to = 'Trace' } },
+                    sent[2].payload.context)
+            end)
+
+            it('records the change when the driver has no handler for it', function()
+                local sent = changedProperty({ ['Poll Interval'] = '30' })
+
+                Properties['Poll Interval'] = '60'
+                OnPropertyChanged('Poll Interval')
+
+                assert.are.equal(false, sent[1].payload.implemented)
+                assert.are.same({ property = { name = 'Poll Interval', from = '30', to = '60' } },
+                    sent[1].payload.context)
+            end)
+
+            it('redacts a property whose name looks secret', function()
+                local sent = changedProperty({ ['API Password'] = 'old', ['Site PIN'] = '1234' },
+                    { OnPropertyChanged = function() end }, { redact = { 'Site PIN' } })
+
+                Properties['API Password'] = 'new'
+                OnPropertyChanged('API Password')
+                Properties['Site PIN'] = '9999'
+                OnPropertyChanged('Site PIN')
+
+                assert.are.same({ name = 'API Password', from = '[redacted]', to = '[redacted]' },
+                    sent[1].payload.context.property)
+                assert.are.same({ name = 'Site PIN', from = '[redacted]', to = '[redacted]' },
+                    sent[2].payload.context.property)
+            end)
+
+            it('leaves out the previous value of a property it never saw', function()
+                local sent = changedProperty({}, { OnPropertyChanged = function() end })
+
+                Properties['Added Later'] = 'x'
+                OnPropertyChanged('Added Later')
+
+                assert.are.same({ property = { name = 'Added Later', to = 'x' } }, sent[1].payload.context)
+            end)
+        end)
+
         it('records a call to an unimplemented handler as not implemented', function()
             local c4, installAgent = lateAgentC4({})
             installAgent()

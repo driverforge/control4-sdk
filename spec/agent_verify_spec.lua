@@ -135,6 +135,75 @@ describe('agent_verify', function()
         _G.C4 = nil
     end)
 
+    it('verifies an invocation only for its signed body, destination and time window', function()
+        local params = {
+            body = '{"kind":"call","name":"ExecuteCommand","args":["START"]}',
+            timestamp = tostring(NOW),
+            nonce = string.rep('ab', 16),
+            attestation = mintAttestation(goodClaims()),
+        }
+        local message = table.concat({ 'driver-invocation-v1', MAC, '42', '77',
+            params.timestamp, params.nonce, params.body }, '|')
+        params.signature = b64(deviceKey:sign(message, 'sha256'))
+
+        assert.is_true(AgentVerify.verifyInvocation(params, MAC, 42, 77, NOW))
+        assert.is_false(AgentVerify.verifyInvocation(params, MAC, 42, 78, NOW))
+        assert.is_false(AgentVerify.verifyInvocation(params, MAC, 42, 77, NOW + 16))
+        params.body = '{"kind":"call","name":"ExecuteCommand","args":["STOP"]}'
+        assert.is_false(AgentVerify.verifyInvocation(params, MAC, 42, 77, NOW))
+    end)
+
+
+    describe('an attestation already verified', function()
+        local RS256 = require 'rs256'
+        before_each(function() AgentVerify._resetVerified() end)
+        after_each(function()
+            if type(RS256.verify) == 'table' then RS256.verify:revert() end
+        end)
+
+        it('is not checked against the root again', function()
+            local attestation = mintAttestation(goodClaims())
+            local verify = spy.on(RS256, 'verify')
+
+            assert.is_table(AgentVerify.verifyAttestation(attestation, MAC, NOW))
+            assert.is_table(AgentVerify.verifyAttestation(attestation, MAC, NOW))
+
+            assert.spy(verify).was.called(1)
+        end)
+
+        it('still has its claims checked', function()
+            local attestation = mintAttestation(goodClaims())
+            assert.is_table(AgentVerify.verifyAttestation(attestation, MAC, NOW))
+
+            local _, expired = AgentVerify.verifyAttestation(attestation, MAC, NOW + 3600)
+            local _, elsewhere = AgentVerify.verifyAttestation(attestation, '11:22:33:44:55:66', NOW)
+
+            assert.are.equal('attestation expired', expired)
+            assert.are.equal('attestation is for a different controller', elsewhere)
+        end)
+
+        it('is not vouched for under a different root', function()
+            local attestation = mintAttestation(goodClaims())
+            assert.is_table(AgentVerify.verifyAttestation(attestation, MAC, NOW))
+            local rogueN, rogueE = keyHex(rogueKey)
+            AgentVerify.ROOT_PUBLIC_KEYS = { ['attest-test-1'] = { n = rogueN, e = rogueE } }
+
+            local _, reason = AgentVerify.verifyAttestation(attestation, MAC, NOW)
+
+            assert.are.equal('attestation signature invalid', reason)
+        end)
+
+        it('is not remembered when the check fails', function()
+            local attestation = mintAttestation(goodClaims(), rogueKey)
+            local verify = spy.on(RS256, 'verify')
+
+            AgentVerify.verifyAttestation(attestation, MAC, NOW)
+            AgentVerify.verifyAttestation(attestation, MAC, NOW)
+
+            assert.spy(verify).was.called(2)
+        end)
+    end)
+
     it('is disabled until a root key is embedded', function()
         AgentVerify.ROOT_PUBLIC_KEYS = {}
         assert.is_false(AgentVerify.enabled())

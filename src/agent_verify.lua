@@ -118,6 +118,33 @@ local function b64urlDecode(input)
     return C4:Base64Decode(input)
 end
 
+-- Attestation signatures already verified. The agent sends the same
+-- attestation with every invocation until it's renewed, and the verifier runs
+-- interpreted (rs256.lua turns the JIT off), so checking it each time would
+-- cost most of a second per call. An entry is keyed by the digest of the
+-- signing input, the signature and the root key, so it vouches only for those
+-- exact bytes under that key; the claims are still checked on every call.
+-- Bounded: when full, it starts again empty.
+local VERIFIED_LIMIT = 16
+local verified, verifiedCount = {}, 0
+
+local function verifySignature(digest, signature, n, e)
+    local cacheKey = sha256Hex(table.concat({ digest, signature, n, e }, "\0"))
+    if cacheKey and verified[cacheKey] then return true end
+    if not RS256.verify(digest, signature, n, e) then return false end
+    if cacheKey then
+        if verifiedCount >= VERIFIED_LIMIT then verified, verifiedCount = {}, 0 end
+        verified[cacheKey] = true
+        verifiedCount = verifiedCount + 1
+    end
+    return true
+end
+
+-- Forget every remembered attestation signature. For specs.
+function M._resetVerified()
+    verified, verifiedCount = {}, 0
+end
+
 -- Verify the cloud-signed attestation JWT against the embedded root.
 -- `expectedKind` is the kind of agent this SDK discovered (by filename):
 -- "anvil" or "driverforge", defaulting to "anvil". An attestation without an
@@ -152,7 +179,7 @@ function M.verifyAttestation(jwt, expectedMac, now, expectedKind)
 
     local digest = sha256Hex(headerB64 .. "." .. claimsB64)
     if not digest then return nil, "runtime cannot hash" end
-    if not RS256.verify(digest, signature, hexToBytes(root.n), hexToBytes(root.e)) then
+    if not verifySignature(digest, signature, hexToBytes(root.n), hexToBytes(root.e)) then
         return nil, "attestation signature invalid"
     end
 
@@ -223,6 +250,34 @@ function M.verifyProof(proof, expected)
     end
 
     return true
+end
+
+-- Attest the relay as an Anvil agent on this controller before verifying
+-- the exact bytes it signed for this SDK instance.
+function M.verifyInvocation(params, mac, agentId, deviceId, now)
+    if type(params) ~= "table" or type(params.body) ~= "string" or #params.body > 8192
+        or type(params.attestation) ~= "string" or #params.attestation > 8192
+        or type(params.signature) ~= "string" or #params.signature > 1024
+        or type(params.nonce) ~= "string" or #params.nonce ~= 32
+        or not params.nonce:match("^[0-9a-f]+$") or params.nonce:match("^0+$")
+        or type(params.timestamp) ~= "string" or not params.timestamp:match("^%d+$") then
+        return false
+    end
+    local timestamp = tonumber(params.timestamp)
+    if not timestamp or math.abs(now - timestamp) > 15 then return false end
+    local claims = M.verifyAttestation(params.attestation, mac, now, "anvil")
+    if not claims then return false end
+
+    local message = table.concat({ "driver-invocation-v1", mac, tostring(agentId),
+        tostring(deviceId), params.timestamp, params.nonce, params.body }, "|")
+    return verifyChallengeSignature(claims.cnf.jwk, message, params.signature)
+end
+
+function M.matchesProject(token, fingerprint)
+    if type(token) ~= "string" or type(fingerprint) ~= "string" or #fingerprint ~= 64 then
+        return false
+    end
+    return sha256Hex(token) == fingerprint
 end
 
 return M
