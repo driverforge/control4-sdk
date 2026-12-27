@@ -79,16 +79,19 @@ fi
 
 SDK_BUILD_ENV="$env_target"
 SDK_ATTESTATION_KEYS="$keys"
-export SDK_BUILD_ENV SDK_ATTESTATION_KEYS
+# SDK_VERSION (X.Y.Z), when set, is stamped into the bundle by build-ci; the
+# release workflow sets it. Unset, the bundle reports "dev".
+SDK_VERSION="${SDK_VERSION:-}"
+export SDK_BUILD_ENV SDK_ATTESTATION_KEYS SDK_VERSION
 
-echo "Building SDK (attestation target: ${env_target}, kids: ${kids})"
+echo "Building SDK ${SDK_VERSION:-dev} (attestation target: ${env_target}, kids: ${kids})"
 
 if command -v squish >/dev/null 2>&1; then
     "${script_dir}/build-ci"
 else
     docker run --rm \
       --user "$(id -u):$(id -g)" \
-      -e SDK_BUILD_ENV -e SDK_ATTESTATION_KEYS \
+      -e SDK_BUILD_ENV -e SDK_ATTESTATION_KEYS -e SDK_VERSION \
       -v "${project_dir}:/repo" -w /repo \
       ghcr.io/driverforge/anvil-lua:1.0.0 ./bin/build-ci
 fi

@@ -96,7 +96,16 @@ jobs:
           busted --lua=luajit spec/
 
       - name: Build
+        env:
+          SDK_VERSION: ${{ inputs.version }}
         run: ./bin/build
+      - name: Check the bundle reports this version
+        run: |
+          VERSION="${{ inputs.version }}"
+          if ! grep -qE "return \"${VERSION}\" -- SDK_VERSION$" dist/driverforge-sdk.lua; then
+            echo "::error::dist/driverforge-sdk.lua does not report version ${VERSION}"
+            exit 1
+          fi
 
       - name: Stage and package artifacts for publishing
         run: |

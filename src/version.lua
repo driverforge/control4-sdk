@@ -1,6 +1,8 @@
 -- Build-time version constant for the Anvil SDK.
 --
--- Bumped on each release before `bin/build`. Once a driver is squished
+-- The release build stamps the version into the bundle: bin/build-ci replaces
+-- the string on the marked line below with SDK_VERSION. Source and unstamped
+-- local builds report "dev", never a release they aren't. Once a driver is squished
 -- with this SDK and shipped to a customer controller, the only way to
 -- update the embedded harness is for the driver author to re-build with
 -- a newer SDK and ship a driver update — so the version embedded here
@@ -13,4 +15,4 @@
 -- A module return, deliberately not a global: the SDK must not write
 -- into the host driver's _G beyond the documented Anvil surface — a
 -- driver using SDK_VERSION for its own purposes would collide.
-return "1.0.0"
+return "dev" -- SDK_VERSION

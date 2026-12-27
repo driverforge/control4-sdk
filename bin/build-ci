@@ -74,3 +74,24 @@ if [ -n "${SDK_ATTESTATION_KEYS:-}" ]; then
 else
     echo "No attestation key provided — agent verification disabled in this build"
 fi
+
+# Stamp the release version into the bundle's version module, at the line
+# src/version.lua marks with `-- SDK_VERSION`. Source keeps "dev", so an
+# unstamped build reports "dev" rather than a release it isn't. The release
+# workflow sets SDK_VERSION from its version input (bin/build passes it through).
+if [ -n "${SDK_VERSION:-}" ]; then
+    if ! printf '%s' "$SDK_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "::error::SDK_VERSION '${SDK_VERSION}' is not X.Y.Z" >&2
+        exit 1
+    fi
+    sed -e "s/^\([[:space:]]*\)return \"dev\" -- SDK_VERSION\$/\1return \"${SDK_VERSION}\" -- SDK_VERSION/" \
+        dist/driverforge-sdk.lua > dist/driverforge-sdk.lua.tmp
+    mv dist/driverforge-sdk.lua.tmp dist/driverforge-sdk.lua
+    if ! grep -qE "^[[:space:]]*return \"${SDK_VERSION}\" -- SDK_VERSION\$" dist/driverforge-sdk.lua; then
+        echo "::error::version stamp did not take — marker not found in the bundle" >&2
+        exit 1
+    fi
+    echo "Stamped SDK version ${SDK_VERSION}"
+else
+    echo "No SDK_VERSION provided — the bundle reports version \"dev\""
+fi
