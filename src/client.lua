@@ -1,6 +1,7 @@
 local Queue = require "queue"
 local Diagnostics = require "diagnostics"
 local LogArgs = require "log_args"
+local Binary = require "binary_strings"
 local AgentVerify = require "agent_verify"
 local Surfaces = require "surfaces"
 local Aggregate = require "aggregate"
@@ -1711,7 +1712,7 @@ local _M = (function()
         elseif call.kind == "call" then
             local func, callable = self:driverFunction(call.name)
             if callable then
-                local args = type(call.args) == "table" and call.args or {}
+                local args = type(call.args) == "table" and Binary.decode(call.args) or {}
                 if self._forwardInvocation then
                     self:forwardInvocation(invocation, call.name, pack(unpack(args, 1, #args)))
                 else
@@ -2053,7 +2054,7 @@ local _M = (function()
 
         -- Encoded first and on its own: a payload that cannot be encoded is
         -- this envelope's problem, and must not read as the agent going away.
-        local encodedOk, encoded = pcall(function() return C4:JsonEncode(data) end)
+        local encodedOk, encoded = pcall(function() return C4:JsonEncode(self:encodeBinary(data)) end)
         if not encodedOk then
             print("Anvil: could not encode an envelope: " .. tostring(encoded))
             return
@@ -2321,6 +2322,22 @@ local _M = (function()
 
     local function logRank(level)
         return LOG_LEVEL_RANK[tostring(level or ""):lower()] or LOG_LEVEL_RANK.info
+    end
+
+    -- Make an envelope safe for JSON (see binary_strings.lua). The handler's own values
+    -- keep their exact bytes; messages and the like have to stay strings. Fleet
+    -- gets text throughout, because its ingestion scans values for secrets and
+    -- would not see one spelled in hex.
+    local EXACT_FIELDS = { args = true, result = true, results = true }
+
+    function anvil:encodeBinary(envelope)
+        local payload = envelope.payload
+        if type(payload) ~= "table" then return envelope end
+        for field, value in next, payload do
+            local exact = EXACT_FIELDS[field] and self._agentKind ~= "driverforge"
+            payload[field] = exact and Binary.encode(value) or Binary.escape(value)
+        end
+        return envelope
     end
 
     -- The envelope as it should reach the bound agent, or nil to drop it.

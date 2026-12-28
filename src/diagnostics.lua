@@ -63,6 +63,8 @@ local function utf8Prefix(value, truncated)
     return size
 end
 
+Diagnostics.utf8Prefix = utf8Prefix
+
 local function captureString(ctx, value)
     local allowed = math.min(limits.stringBytes, limits.totalStringBytes - ctx.stringBytes)
     local count = math.min(#value, math.max(0, allowed))

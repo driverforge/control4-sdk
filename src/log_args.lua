@@ -1,6 +1,6 @@
 -- Turns a log call's arguments into telemetry: a readable `message` string,
 -- plus the arguments themselves as plain JSON-shaped values when any of them
--- is not a string.
+-- is not a string, or is a binary one.
 --
 --   Log:Debug("Response received:", { status = 200, body = "OK" })
 --     message = "Response received: [table]"
@@ -12,6 +12,8 @@
 -- fresh tree, bounded in depth, breadth and size; whatever the bounds cut is
 -- replaced with a "[truncated]" marker and reported, so a reader can tell an
 -- empty table from one that was too big to send.
+local Binary = require "binary_strings"
+
 local LogArgs = {}
 
 LogArgs.limits = {
@@ -135,9 +137,12 @@ encode = function(ctx, value, depth)
         local limit = math.min(LogArgs.limits.stringBytes, LogArgs.limits.bytes - ctx.bytes)
         if #value > limit then
             ctx.truncated = true
-            value = cutString(value, math.max(limit, 0)) .. "…"
+            value = cutString(value, math.max(limit, 0))
+            -- Nothing is added to binary data: a reader takes it as bytes.
+            if not Binary.isBinary(value) then value = value .. "…" end
         end
-        ctx.bytes = ctx.bytes + #value
+        -- Binary data goes out as hex, two characters a byte.
+        ctx.bytes = ctx.bytes + #value * (Binary.isBinary(value) and 2 or 1)
         return value
     end
     if kind == "number" then return encodeNumber(value) end
@@ -148,14 +153,14 @@ encode = function(ctx, value, depth)
 end
 
 -- Encode a packed argument list ({ n = count, ... }).
--- Returns message, args, truncated. `args` is nil when every argument is a
--- string: the message already carries them, and most log calls are text.
+-- Returns message, args, truncated. `args` is nil when every argument is
+-- text: the message already carries them, and most log calls are text.
 function LogArgs.encode(packed)
     local parts, structured = {}, false
     for i = 1, packed.n do
         local value = packed[i]
         parts[i] = messagePart(value)
-        if type(value) ~= "string" then structured = true end
+        if type(value) ~= "string" or Binary.isBinary(value) then structured = true end
     end
     local message = table.concat(parts, " ")
     if not structured then return message, nil, false end

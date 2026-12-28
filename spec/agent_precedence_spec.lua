@@ -366,6 +366,76 @@ describe('agent precedence and surfaces', function()
         assert.are.same({ traceId = params.nonce, replayOf = replayOf }, seen)
     end)
 
+    describe('binary data', function()
+        local REPLY = '\34\201\0\0\242\176\255\255'
+        local HEX = { encoding = 'hex', value = '22c90000f2b0ffff' }
+
+        -- LuaJIT can read a handler's parameter names, so its arguments are
+        -- recorded by name there and by position on PUC Lua.
+        local function dataArg(args) return args.strData or args[3] end
+
+        local function connected(kind, handlers)
+            local env = { installed = { ['anvil-agent.c4z'] = 42 }, c4 = {
+                JsonDecode = function(_, value) return require('cjson').decode(value) end,
+            } }
+            local anvil = load(env, nil, handlers)
+            OnDriverLateInit()
+            anvil._verifyState, anvil._agentKind = 'verified', kind
+            env.sends = {}
+            return anvil, env
+        end
+
+        it('reaches the agent as hex in arguments and results, while the driver gets the bytes', function()
+            local received
+            local _, env = connected('anvil', { ReceivedFromNetwork = function(idBinding, nPort, strData)
+                received = strData
+                return strData
+            end })
+            assert.are.equal(REPLY, ReceivedFromNetwork(6001, 502, REPLY))
+            assert.are.equal(REPLY, received)
+            local event = envelopes(env, 'event')[1].payload
+            assert.are.same(HEX, dataArg(event.args))
+            assert.are.same(HEX, event.result)
+            assert.are.same({ { value = HEX } }, event.results)
+        end)
+
+        it('is escaped in a log message and an error message, which stay strings', function()
+            local anvil, env = connected('anvil', { ReceivedFromNetwork = function(_, _, strData)
+                error('bad reply ' .. strData, 0)
+            end })
+            anvil:forwardLogArgs('info', { n = 2, 'reply:', '\255\0' })
+            pcall(ReceivedFromNetwork, 6001, 502, '\255')
+            local log = envelopes(env, 'log')[1].payload
+            assert.are.equal('reply: \\xFF\\x00', log.message)
+            assert.are.same({ 'reply:', { encoding = 'hex', value = 'ff00' } }, log.args)
+            local err = envelopes(env, 'error')[1].payload
+            assert.are.equal('bad reply \\xFF', err.value)
+            assert.are.same({ encoding = 'hex', value = 'ff' }, dataArg(err.args))
+        end)
+
+        it('stays readable for Fleet, whose ingestion scans values for secrets', function()
+            local anvil = load({})
+            anvil._agentKind = 'driverforge'
+            local wire = anvil:encodeBinary({ eventType = 'log',
+                payload = { message = 'x', args = { 'token=abc\0' } } })
+            assert.are.same({ 'token=abc\\x00' }, wire.payload.args)
+        end)
+
+        it('is restored before a replay calls the driver', function()
+            local received
+            local anvil = connected('anvil', { ReceivedFromNetwork = function(...) received = { ... } end })
+            local enabled = stub(AgentVerify, 'enabled').returns(true)
+            local verify = stub(AgentVerify, 'verifyInvocation').returns(true)
+            anvil:handleProtocolCommand('ANVIL_DRIVER_INVOKE', {
+                nonce = string.rep('d', 32), timestamp = tostring(os.time()),
+                body = '{"kind":"call","name":"ReceivedFromNetwork","args":[6001,502,'
+                    .. '{"encoding":"hex","value":"22c90000f2b0ffff"}]}' })
+            verify:revert()
+            enabled:revert()
+            assert.are.same({ 6001, 502, REPLY }, received)
+        end)
+    end)
+
     describe('under driverforge run', function()
         local env, anvil, forwarded, enabled, verify
 
